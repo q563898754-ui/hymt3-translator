@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.hymt.offline.data.AsrModelManager
+import com.hymt.offline.data.AsrModelType
 import com.hymt.offline.data.HistoryItem
 import com.hymt.offline.data.HistoryRepository
 import com.hymt.offline.data.Lang
@@ -13,6 +15,8 @@ import com.hymt.offline.data.Languages
 import com.hymt.offline.data.ModelManager
 import com.hymt.offline.llm.HyMtEngine
 import com.hymt.offline.llm.PromptBuilder
+import com.hymt.offline.speech.AudioRecorder
+import com.hymt.offline.speech.LocalAsrEngine
 import com.hymt.offline.speech.Speaker
 import com.hymt.offline.speech.VoiceInput
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +40,12 @@ sealed interface ModelStatus {
 
 enum class PickerTarget { SOURCE, TARGET }
 
+data class AsrDownloadState(
+    val type: AsrModelType,
+    val done: Long,
+    val total: Long
+)
+
 data class UiState(
     val sourceLang: String = Languages.AUTO,
     val targetLang: String = "en",
@@ -45,19 +55,28 @@ data class UiState(
     val modelStatus: ModelStatus = ModelStatus.Missing,
     val stats: String? = null,
     val listening: Boolean = false,
+    val transcribing: Boolean = false,
     val partial: String = "",
     val history: List<HistoryItem> = emptyList(),
     val message: String? = null,
     val picker: PickerTarget? = null,
     val freeSpaceGb: Double = 0.0,
     val speechIssue: String? = null,
-    val autoSpeak: Boolean = true
+    val autoSpeak: Boolean = true,
+    val useLocalAsr: Boolean = true,
+    val activeAsrModel: AsrModelType = AsrModelType.SENSE_VOICE,
+    val installedAsrModels: Set<AsrModelType> = emptySet(),
+    val asrDownload: AsrDownloadState? = null,
+    val needAsrSetup: Boolean = false
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val engine = HyMtEngine()
     private val models = ModelManager(app)
+    private val asrModels = AsrModelManager(app)
+    private val localAsr = LocalAsrEngine(asrModels)
+    private val audioRecorder = AudioRecorder()
     private val historyRepo = HistoryRepository(app)
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -67,17 +86,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             targetLang = prefs.getString(KEY_TARGET, "en") ?: "en",
             history = historyRepo.load(),
             freeSpaceGb = models.freeSpaceBytes() / 1_000_000_000.0,
-            autoSpeak = prefs.getBoolean(KEY_AUTO_SPEAK, true)
+            autoSpeak = prefs.getBoolean(KEY_AUTO_SPEAK, true),
+            useLocalAsr = prefs.getBoolean(KEY_USE_LOCAL_ASR, true),
+            activeAsrModel = AsrModelType.fromId(prefs.getString(KEY_ASR_MODEL, null)),
+            installedAsrModels = asrModels.installedSet()
         )
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private var translateJob: Job? = null
     private var prepareJob: Job? = null
+    private var asrDownloadJob: Job? = null
+    private var asrTranscribeJob: Job? = null
     private var voice: VoiceInput? = null
     private var speaker: Speaker? = null
     private var manualSpeak = false
     private var lastProgressEmit = 0L
+    private var lastAsrProgressEmit = 0L
 
     init {
         bootstrap()
@@ -350,6 +375,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleListening(localeTag: String) {
         val current = _state.value
+        if (current.useLocalAsr) {
+            toggleLocalListening()
+            return
+        }
         val input = ensureVoice()
         if (current.listening) {
             input.stop()
@@ -358,6 +387,203 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         _state.update { it.copy(listening = true, partial = "", message = null) }
         input.start(localeTag)
+    }
+
+    private fun toggleLocalListening() {
+        val current = _state.value
+        if (current.transcribing) return
+        if (current.listening) {
+            audioRecorder.stop()
+            return
+        }
+
+        val installed = asrModels.installedSet()
+        _state.update { it.copy(installedAsrModels = installed) }
+
+        val targetModel = when {
+            current.activeAsrModel in installed -> current.activeAsrModel
+            installed.isNotEmpty() -> {
+                val fallback = installed.first()
+                prefs.edit().putString(KEY_ASR_MODEL, fallback.id).apply()
+                _state.update { it.copy(activeAsrModel = fallback) }
+                fallback
+            }
+            else -> {
+                _state.update { it.copy(needAsrSetup = true) }
+                return
+            }
+        }
+
+        _state.update { it.copy(listening = true, partial = "正在聆听…", message = null) }
+        audioRecorder.start(
+            scope = viewModelScope,
+            autoStopOnSilence = true,
+            onProgress = { elapsedSec, speaking ->
+                val hint = String.format(
+                    Locale.US,
+                    "%.1fs · %s",
+                    elapsedSec,
+                    if (speaking) "检测到人声" else "请说话…"
+                )
+                _state.update { it.copy(partial = hint) }
+            },
+            onFinished = { samples ->
+                transcribeLocalAudio(samples, targetModel)
+            },
+            onError = { msg ->
+                _state.update {
+                    it.copy(listening = false, transcribing = false, partial = "", message = msg)
+                }
+            }
+        )
+    }
+
+    private fun transcribeLocalAudio(samples: FloatArray, modelType: AsrModelType) {
+        asrTranscribeJob?.cancel()
+        asrTranscribeJob = viewModelScope.launch {
+            _state.update {
+                it.copy(listening = false, transcribing = true, partial = "正在离线识别…")
+            }
+            val sourceLang = _state.value.sourceLang
+            val outcome = withContext(Dispatchers.Default) {
+                runCatching {
+                    localAsr.transcribe(samples, AudioRecorder.SAMPLE_RATE, modelType, sourceLang)
+                }
+            }
+            outcome.onSuccess { recognized ->
+                if (recognized.isBlank()) {
+                    _state.update {
+                        it.copy(
+                            transcribing = false,
+                            partial = "",
+                            message = "没有识别到有效语音，请重试"
+                        )
+                    }
+                } else {
+                    val merged = listOf(_state.value.sourceText.trim(), recognized.trim())
+                        .filter { it.isNotEmpty() }
+                        .joinToString(" ")
+                    _state.update {
+                        it.copy(
+                            sourceText = merged,
+                            transcribing = false,
+                            partial = ""
+                        )
+                    }
+                    translate()
+                }
+            }.onFailure { e ->
+                _state.update {
+                    it.copy(
+                        transcribing = false,
+                        partial = "",
+                        message = "本地识别失败：${e.message ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleUseLocalAsr() {
+        val next = !_state.value.useLocalAsr
+        if (next) {
+            voice?.stop()
+        } else {
+            audioRecorder.cancel()
+        }
+        prefs.edit().putBoolean(KEY_USE_LOCAL_ASR, next).apply()
+        _state.update { it.copy(useLocalAsr = next, listening = false, partial = "") }
+    }
+
+    fun selectAsrModel(type: AsrModelType) {
+        if (!asrModels.isInstalled(type)) {
+            downloadAsrModel(type)
+            return
+        }
+        prefs.edit().putString(KEY_ASR_MODEL, type.id).apply()
+        _state.update {
+            it.copy(
+                activeAsrModel = type,
+                installedAsrModels = asrModels.installedSet(),
+                message = "已切换本地语音模型：${type.title}"
+            )
+        }
+    }
+
+    fun downloadAsrModel(type: AsrModelType) {
+        if (_state.value.asrDownload != null) {
+            _state.update { it.copy(message = "已有语音模型正在下载中") }
+            return
+        }
+        _state.update { it.copy(needAsrSetup = false) }
+        asrDownloadJob?.cancel()
+        asrDownloadJob = viewModelScope.launch {
+            _state.update { it.copy(asrDownload = AsrDownloadState(type, 0L, -1L)) }
+            val result = runCatching {
+                asrModels.download(type) { done, total ->
+                    val now = SystemClock.elapsedRealtime()
+                    if (done > 0 && now - lastAsrProgressEmit < 200 && (total <= 0 || done < total)) {
+                        return@download
+                    }
+                    lastAsrProgressEmit = now
+                    _state.update {
+                        it.copy(asrDownload = AsrDownloadState(type, done, total))
+                    }
+                }
+            }
+            result.onSuccess {
+                prefs.edit().putString(KEY_ASR_MODEL, type.id).apply()
+                _state.update {
+                    it.copy(
+                        asrDownload = null,
+                        activeAsrModel = type,
+                        installedAsrModels = asrModels.installedSet(),
+                        message = "${type.title} 下载完成，现在可直接离线说话"
+                    )
+                }
+            }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) {
+                    _state.update { it.copy(asrDownload = null) }
+                    return@launch
+                }
+                _state.update {
+                    it.copy(
+                        asrDownload = null,
+                        message = "语音模型下载失败：${e.message ?: "网络不可用"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelAsrDownload() {
+        asrDownloadJob?.cancel()
+        asrDownloadJob = null
+        _state.update { it.copy(asrDownload = null, message = "已取消语音模型下载") }
+    }
+
+    fun deleteAsrModel(type: AsrModelType) {
+        viewModelScope.launch(Dispatchers.IO) {
+            localAsr.release()
+            asrModels.delete(type)
+            val remaining = asrModels.installedSet()
+            val nextActive = if (_state.value.activeAsrModel == type && remaining.isNotEmpty()) {
+                remaining.first().also { prefs.edit().putString(KEY_ASR_MODEL, it.id).apply() }
+            } else {
+                _state.value.activeAsrModel
+            }
+            _state.update {
+                it.copy(
+                    installedAsrModels = remaining,
+                    activeAsrModel = nextActive,
+                    message = "已删除 ${type.title}"
+                )
+            }
+        }
+    }
+
+    fun dismissAsrSetup() {
+        _state.update { it.copy(needAsrSetup = false) }
     }
 
     fun speakOutput() {
@@ -447,6 +673,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         super.onCleared()
+        audioRecorder.cancel()
+        localAsr.release()
         voice?.release()
         speaker?.release()
         engine.close()
@@ -457,6 +685,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_SOURCE = "lang_source"
         private const val KEY_TARGET = "lang_target"
         private const val KEY_AUTO_SPEAK = "auto_speak"
+        private const val KEY_USE_LOCAL_ASR = "use_local_asr"
+        private const val KEY_ASR_MODEL = "asr_model"
         private const val MAX_NEW_TOKENS = 1024
         private const val REQUIRED_FREE_BYTES = 3_000_000_000L
     }

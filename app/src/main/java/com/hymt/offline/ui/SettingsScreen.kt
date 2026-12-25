@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -37,8 +38,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.hymt.offline.AsrDownloadState
 import com.hymt.offline.ModelStatus
 import com.hymt.offline.UiState
+import com.hymt.offline.data.AsrModelType
 import com.hymt.offline.data.HistoryItem
 
 @Composable
@@ -46,6 +49,10 @@ fun SettingsScreen(
     state: UiState,
     onBack: () -> Unit,
     onToggleAutoSpeak: () -> Unit,
+    onToggleUseLocalAsr: () -> Unit,
+    onSelectAsrModel: (AsrModelType) -> Unit,
+    onCancelAsrDownload: () -> Unit,
+    onDeleteAsrModel: (AsrModelType) -> Unit,
     onUseHistory: (HistoryItem) -> Unit,
     onClearHistory: () -> Unit,
     onDeleteModel: () -> Unit,
@@ -131,8 +138,53 @@ fun SettingsScreen(
             Spacer(Modifier.height(12.dp))
 
             SettingsCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "内置离线语音识别",
+                            color = TextMain,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = "直接录音并在本地识别，不依赖手机系统语音服务",
+                            color = TextFaint,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = state.useLocalAsr,
+                        onCheckedChange = { onToggleUseLocalAsr() },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF032018),
+                            checkedTrackColor = Mint,
+                            uncheckedThumbColor = TextDim,
+                            uncheckedTrackColor = PanelTop
+                        )
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                AsrModelType.entries.forEachIndexed { idx, type ->
+                    if (idx > 0) Spacer(Modifier.height(10.dp))
+                    AsrModelRow(
+                        type = type,
+                        installed = type in state.installedAsrModels,
+                        active = state.useLocalAsr && state.activeAsrModel == type,
+                        download = state.asrDownload?.takeIf { it.type == type },
+                        anyDownloading = state.asrDownload != null,
+                        onSelect = { onSelectAsrModel(type) },
+                        onCancel = onCancelAsrDownload,
+                        onDelete = { onDeleteAsrModel(type) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            SettingsCard {
                 Text(
-                    text = "模型",
+                    text = "翻译模型",
                     color = TextDim,
                     fontSize = 12.sp,
                     letterSpacing = 1.sp
@@ -212,6 +264,17 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 DiagRow(
+                    label = "当前识别方式",
+                    value = if (state.useLocalAsr) {
+                        val ready = state.activeAsrModel in state.installedAsrModels
+                        "内置离线 · ${state.activeAsrModel.title}" + if (ready) "（就绪）" else "（未下载）"
+                    } else {
+                        "系统语音服务"
+                    },
+                    actionLabel = null,
+                    action = null
+                )
+                DiagRow(
                     label = "麦克风权限",
                     value = if (micGranted) "已授权" else "未授权",
                     actionLabel = if (micGranted) null else "去设置",
@@ -233,6 +296,141 @@ fun SettingsScreen(
                 )
                 if (ttsEngines.isNotEmpty()) ServiceList(ttsEngines)
             }
+        }
+    }
+}
+
+@Composable
+private fun AsrModelRow(
+    type: AsrModelType,
+    installed: Boolean,
+    active: Boolean,
+    download: AsrDownloadState?,
+    anyDownloading: Boolean,
+    onSelect: () -> Unit,
+    onCancel: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(ChipShape)
+            .background(PanelTop.copy(alpha = 0.65f))
+            .padding(10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = type.title,
+                    color = TextMain,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = type.subtitle,
+                    color = TextFaint,
+                    fontSize = 11.sp
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            when {
+                download != null -> {
+                    Text(
+                        text = "取消",
+                        color = Danger,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clip(ChipShape)
+                            .clickable(onClick = onCancel)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+
+                installed && active -> {
+                    Text(
+                        text = "使用中",
+                        color = Mint,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 6.dp)
+                    )
+                    Text(
+                        text = "删除",
+                        color = Danger,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clip(ChipShape)
+                            .clickable(onClick = onDelete)
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
+
+                installed -> {
+                    Text(
+                        text = "切换",
+                        color = Mint,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clip(ChipShape)
+                            .clickable(onClick = onSelect)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                    Text(
+                        text = "删除",
+                        color = Danger,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clip(ChipShape)
+                            .clickable(onClick = onDelete)
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
+
+                else -> {
+                    Text(
+                        text = "下载",
+                        color = if (anyDownloading) TextFaint else Mint,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(ChipShape)
+                            .clickable(enabled = !anyDownloading, onClick = onSelect)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+        if (download != null) {
+            Spacer(Modifier.height(8.dp))
+            val fraction = if (download.total > 0) {
+                (download.done.toFloat() / download.total.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            LinearProgressIndicator(
+                progress = { fraction },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(ChipShape),
+                color = Mint,
+                trackColor = Panel
+            )
+            Spacer(Modifier.height(4.dp))
+            val doneMb = download.done / 1_000_000.0
+            val totalMb = if (download.total > 0) download.total / 1_000_000.0 else type.approxMb.toDouble()
+            Text(
+                text = String.format(
+                    java.util.Locale.US,
+                    "下载中 %.0f%%（%.1f / %.0f MB）",
+                    fraction * 100f,
+                    doneMb,
+                    totalMb
+                ),
+                color = TextDim,
+                fontSize = 10.sp
+            )
         }
     }
 }

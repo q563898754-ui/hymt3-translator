@@ -10,7 +10,7 @@
 | 翻译 | 102 种语言互译，目标语言用官方推荐的中文提示词 |
 | 模型 | Hy-MT3-1.8B Q4_K_M（1.35 GB），8 GB 内存机型可跑 |
 | 推理 | llama.cpp（源码集成，NDK 编译，纯 CPU，arm64-v8a） |
-| 语音 | 语音输入走系统「设备端」识别（API 31+ 优先，强制 prefer-offline）；译文朗读走系统 TTS |
+| 语音 | 内置 **sherpa-onnx** 本地离线语音识别（`AudioRecord` 直采 + 自动停顿检测，支持 SenseVoice-Small / Whisper Base 按需下载，可选回退系统识别）；译文朗读走系统 TTS（小语种优先 RHVoice） |
 | 界面 | Jetpack Compose，深色中控屏风格，手机单列 / 平板三栏自适应，语言宫格选择器 |
 | 其他 | 流式输出、tok/s 统计、历史记录、系统分享入口、断点续传下载 |
 
@@ -27,9 +27,17 @@
 
 ### 方式二：Android Studio
 
-1. 用 Android Studio 打开 `hymt-android` 目录。
-2. 首次同步会自动下载 Gradle 8.9 / AGP 8.7.3 / NDK 27.0.12077973 / CMake 3.22.1。
-3. 直接 Run，或 `Build > Build APK(s)`。
+1. 先下载 `sherpa-onnx` Android AAR 到 `app/libs/sherpa-onnx-2.0.4.aar`（GitHub Actions 会自动下载，无需手动操作）：
+
+```bash
+mkdir -p app/libs
+curl -fL -o app/libs/sherpa-onnx-2.0.4.aar \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar
+```
+
+2. 用 Android Studio 打开 `hymt-android` 目录。
+3. 首次同步会自动下载 Gradle 8.9 / AGP 8.7.3 / NDK 27.0.12077973 / CMake 3.22.1。
+4. 直接 Run，或 `Build > Build APK(s)`。
 
 命令行等价：
 
@@ -78,7 +86,9 @@ app/src/main/java/com/hymt/offline/
 
 - **仅支持 arm64-v8a**：1.35 GB 模型在 32 位设备上没有实用价值，已裁剪其他 ABI。
 - **内存**：加载后常驻约 1.5–1.8 GB（含 2048 token 的 KV 缓存），建议 8 GB 及以上机型；低内存机型可能被系统回收。
-- **语音识别不是 100% 自包含**：走 Android 系统识别器并强制 `EXTRA_PREFER_OFFLINE`，能否真正离线取决于设备是否安装了对应语言的离线语音包。若要完全自包，需要再集成 whisper.cpp（可作为后续扩展，当前版本未包含）。
+- **本地离线语音识别（v0.9.0+）**：内置 `sherpa-onnx`，直接通过 `AudioRecord` 采集 16kHz PCM 并在端侧离线识别，彻底摆脱国产 ROM 系统语音服务限制。在「设置 → 内置离线语音识别」中按需下载：
+  - **SenseVoice-Small（INT8，约 228 MB，推荐）**：中/英/日/韩/粤极速识别，自动加标点；优先从 ModelScope 直连下载。
+  - **Whisper Base（INT8，约 153 MB）**：支持包含乌兹别克语在内的 99 种语言；优先从 `hf-mirror.com` 下载。
 - **朗读依赖系统语音引擎**：中文/英文由系统引擎本地朗读；乌兹别克语等小语种需要安装支持该语言的引擎（例如开源的 RHVoice），并在系统「文字转语音」中设为首选引擎。应用本身不联网朗读。
 - **单次输入上限 2400 字符**：受上下文预算约束，超出会截断并提示。
 - **llama.cpp 跟随 master**：Hy-MT3 属较新架构，构建时取最新源码；如需锁定版本请改 `GIT_TAG`。

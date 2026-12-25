@@ -13,8 +13,8 @@ android {
         applicationId = "com.hymt.offline"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.8.3"
+        versionCode = 12
+        versionName = "0.9.0"
 
         // Hy-MT3-1.8B 为 1.35 GB 级模型，仅提供 64 位 ARM 版本
         ndk {
@@ -102,5 +102,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // sherpa-onnx 离线语音识别引擎（由 CI 或本地脚本下载至 app/libs/）
+    implementation(files("libs/sherpa-onnx-2.0.4.aar"))
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.hymt.offline.data.AsrModelType
 import com.hymt.offline.data.Languages
 import com.hymt.offline.ui.HyMtTheme
 import com.hymt.offline.ui.LanguageSheet
@@ -190,6 +191,53 @@ private fun RootScreen(vm: AppViewModel) {
         )
     }
 
+    if (state.needAsrSetup) {
+        AlertDialog(
+            onDismissRequest = vm::dismissAsrSetup,
+            title = { Text("下载本地离线语音模型") },
+            text = {
+                Column {
+                    Text(
+                        "内置 sherpa-onnx 离线识别直接读取麦克风，不依赖手机系统语音服务。首次下载一次即可全程离线使用："
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "• SenseVoice-Small（约 228 MB）：中/英/日/韩/粤极速识别（推荐）",
+                        fontSize = 13.sp
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "• Whisper Base（约 153 MB）：支持含乌兹别克语在内的 99 种语言",
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = "下载 Whisper Base（含乌兹别克语）",
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clickable {
+                                vm.downloadAsrModel(AsrModelType.WHISPER_BASE)
+                                showSettings = true
+                            }
+                            .padding(top = 12.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.downloadAsrModel(AsrModelType.SENSE_VOICE)
+                    showSettings = true
+                }) {
+                    Text("下载 SenseVoice（推荐）")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = vm::dismissAsrSetup) {
+                    Text("稍后")
+                }
+            }
+        )
+    }
+
     if (showPermDialog) {
         AlertDialog(
             onDismissRequest = { showPermDialog = false },
@@ -231,6 +279,10 @@ private fun RootScreen(vm: AppViewModel) {
                     state = state,
                     onBack = { showSettings = false },
                     onToggleAutoSpeak = vm::toggleAutoSpeak,
+                    onToggleUseLocalAsr = vm::toggleUseLocalAsr,
+                    onSelectAsrModel = vm::selectAsrModel,
+                    onCancelAsrDownload = vm::cancelAsrDownload,
+                    onDeleteAsrModel = vm::deleteAsrModel,
                     onUseHistory = { item ->
                         vm.useHistory(item)
                         showSettings = false

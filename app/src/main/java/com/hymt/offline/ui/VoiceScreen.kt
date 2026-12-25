@@ -77,13 +77,47 @@ fun VoiceScreen(
             contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                BigMicButton(state.listening, onMic)
+                BigMicButton(state.listening || state.transcribing, onMic)
                 Spacer(Modifier.height(22.dp))
+                val statusText = when {
+                    state.transcribing -> "正在本地离线识别…"
+                    state.listening && state.useLocalAsr -> "正在聆听，说完停顿自动识别（也可点此结束）"
+                    state.listening -> "正在聆听，说完再点一次"
+                    state.asrDownload != null -> {
+                        val dl = state.asrDownload
+                        val pct = if (dl.total > 0) (dl.done * 100 / dl.total).coerceIn(0, 100) else 0
+                        "正在下载 ${dl.type.title}… $pct%"
+                    }
+                    else -> "点一下开始说话"
+                }
                 Text(
-                    text = if (state.listening) "正在聆听，说完再点一次" else "点一下开始说话",
-                    color = if (state.listening) Mint else TextDim,
-                    fontSize = 14.sp
+                    text = statusText,
+                    color = if (state.listening || state.transcribing) Mint else TextDim,
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center
                 )
+                if (state.useLocalAsr && state.asrDownload == null) {
+                    Spacer(Modifier.height(6.dp))
+                    val ready = state.installedAsrModels.isNotEmpty()
+                    val activeModel = if (state.activeAsrModel in state.installedAsrModels) {
+                        state.activeAsrModel
+                    } else {
+                        state.installedAsrModels.firstOrNull()
+                    }
+                    Text(
+                        text = if (ready && activeModel != null) {
+                            "内置离线 · ${activeModel.title}"
+                        } else {
+                            "未下载离线语音模型 · 点此下载"
+                        },
+                        color = if (ready) TextFaint else Amber,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clip(ChipShape)
+                            .clickable(onClick = onOpenSettings)
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
                 if (!micGranted) {
                     Spacer(Modifier.height(10.dp))
                     Text(

@@ -201,7 +201,7 @@ private fun SourcePanel(
                     }
                 }
             )
-            if (state.listening && state.partial.isNotEmpty()) {
+            if ((state.listening || state.transcribing) && state.partial.isNotEmpty()) {
                 Text(
                     text = state.partial,
                     color = Amber,
@@ -219,8 +219,13 @@ private fun SourcePanel(
         ) {
             ActionChip(
                 icon = Icons.Filled.Mic,
-                text = if (state.listening) "停止" else "说话",
-                accent = state.listening,
+                text = when {
+                    state.transcribing -> "识别中"
+                    state.listening -> "停止"
+                    else -> "说话"
+                },
+                accent = state.listening || state.transcribing,
+                enabled = !state.transcribing,
                 onClick = onMic
             )
             ActionChip(icon = Icons.Filled.ContentPaste, text = "粘贴", onClick = onPaste)
