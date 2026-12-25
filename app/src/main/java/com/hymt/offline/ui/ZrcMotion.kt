@@ -57,11 +57,11 @@ object ZrcMotionTokens {
         return spring(dampingRatio = dampingRatio, stiffness = stiffness)
     }
 
-    /** 实用触控按压弹簧（稳重利落） */
-    val ButtonPressSpring: SpringSpec<Float> = spring(dampingRatio = 0.78f, stiffness = 520f)
+    /** 实用触控按压弹簧（泛型安全，兼容 Float / Dp / IntOffset） */
+    fun <T> buttonPressSpring(): SpringSpec<T> = spring(dampingRatio = 0.78f, stiffness = 520f)
 
-    /** 形态变形专用弹簧（按钮→声波胶囊展开/回缩，微带弹性回弹） */
-    val MorphSpring: SpringSpec<Float> = visualSpring(0.36f, bounce = 0.22f)
+    /** 形态变形专用弹簧（泛型安全，兼容 Float / Dp） */
+    fun <T> morphSpring(): SpringSpec<T> = visualSpring(0.36f, bounce = 0.22f)
 
     /** 严格限定于静止外框内部的受击声波膜弹簧（Cinetic v3 0.36 阻尼） */
     val MembraneSpring: SpringSpec<Float> = spring(dampingRatio = 0.36f, stiffness = 320f)

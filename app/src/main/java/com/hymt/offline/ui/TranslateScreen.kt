@@ -348,13 +348,13 @@ private fun MorphingTranslateFab(
     )
     val corner by animateDpAsState(
         targetValue = if (translating) 14.dp else 24.dp,
-        animationSpec = ZrcMotionTokens.MorphSpring,
+        animationSpec = ZrcMotionTokens.morphSpring(),
         label = "fab-corner"
     )
 
     AnimatedVisibility(
         visible = visible,
-        enter = scaleIn(initialScale = 0.7f, animationSpec = ZrcMotionTokens.MorphSpring) + fadeIn(tween(150)),
+        enter = scaleIn(initialScale = 0.7f, animationSpec = ZrcMotionTokens.morphSpring()) + fadeIn(tween(150)),
         exit = scaleOut(targetScale = 0.7f, animationSpec = tween(130)) + fadeOut(tween(120))
     ) {
         val shape = RoundedCornerShape(corner)

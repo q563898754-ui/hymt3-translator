@@ -318,14 +318,14 @@ private fun MorphingVoiceDock(
 
     val dockHeight by animateDpAsState(
         targetValue = if (isMorphed) 84.dp else 72.dp,
-        animationSpec = ZrcMotionTokens.MorphSpring,
+        animationSpec = ZrcMotionTokens.morphSpring(),
         label = "dock-height"
     )
 
     AnimatedContent(
         targetState = isMorphed,
         transitionSpec = {
-            (fadeIn(tween(180)) + scaleIn(initialScale = 0.94f, animationSpec = ZrcMotionTokens.MorphSpring))
+            (fadeIn(tween(180)) + scaleIn(initialScale = 0.94f, animationSpec = ZrcMotionTokens.morphSpring()))
                 .togetherWith(
                     fadeOut(tween(140)) + scaleOut(targetScale = 0.96f, animationSpec = tween(140))
                 )
@@ -479,22 +479,22 @@ private fun OrganicSpeakerPill(
 
     val scale by animateFloatAsState(
         targetValue = if (pressed) 0.95f else 1f,
-        animationSpec = ZrcMotionTokens.ButtonPressSpring,
+        animationSpec = ZrcMotionTokens.buttonPressSpring(),
         label = "pill-press-scale"
     )
     val pressOffsetY by animateDpAsState(
         targetValue = if (pressed) 2.5.dp else 0.dp,
-        animationSpec = ZrcMotionTokens.ButtonPressSpring,
+        animationSpec = ZrcMotionTokens.buttonPressSpring(),
         label = "pill-press-depth"
     )
     val pressElevation by animateDpAsState(
         targetValue = if (pressed) 4.dp else 16.dp,
-        animationSpec = ZrcMotionTokens.ButtonPressSpring,
+        animationSpec = ZrcMotionTokens.buttonPressSpring(),
         label = "pill-press-elev"
     )
     val cornerRadius by animateDpAsState(
         targetValue = if (pressed) 24.dp else 36.dp,
-        animationSpec = ZrcMotionTokens.ButtonPressSpring,
+        animationSpec = ZrcMotionTokens.buttonPressSpring(),
         label = "pill-press-corner"
     )
 

@@ -252,7 +252,7 @@ fun UnifiedTopIsland(
     var swapCount by remember { mutableIntStateOf(0) }
     val swapRotation by animateFloatAsState(
         targetValue = swapCount * 180f,
-        animationSpec = ZrcMotionTokens.MorphSpring,
+        animationSpec = ZrcMotionTokens.morphSpring(),
         label = "swap-rot"
     )
 
