@@ -9,6 +9,64 @@ permissions:
   contents: write
 
 jobs:
+  export-uzb-tts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check if Uzbek TTS release already exists
+        id: check-uzb
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view tts-models --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python 3.10
+        if: steps.check-uzb.outputs.exists != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Export Meta MMS Uzbek TTS to sherpa-onnx VITS ONNX
+        if: steps.check-uzb.outputs.exists != 'true'
+        run: |
+          mkdir -p uzb_export && cd uzb_export
+          curl -fL -o G_100000.pth https://huggingface.co/facebook/mms-tts/resolve/main/models/uzb-script_cyrillic/G_100000.pth
+          curl -fL -o config.json https://huggingface.co/facebook/mms-tts/resolve/main/models/uzb-script_cyrillic/config.json
+          curl -fL -o vocab.txt https://huggingface.co/facebook/mms-tts/resolve/main/models/uzb-script_cyrillic/vocab.txt
+          curl -fL -o vits-mms.py https://huggingface.co/csukuangfj/vits-mms-rus/resolve/main/vits-mms.py
+
+          pip install -q "numpy<2" onnx scipy Cython
+          pip install -q "torch==2.1.2+cpu" --extra-index-url https://download.pytorch.org/whl/cpu
+
+          git clone --depth 1 https://huggingface.co/spaces/mms-meta/MMS
+          export PYTHONPATH="$PWD/MMS:$PWD/MMS/vits:$PYTHONPATH"
+          pushd MMS/vits/monotonic_align
+          python3 setup.py build
+          cp build/lib*/vits/monotonic_align/core*.so .
+          sed -i.bak s/.monotonic_align.core/.core/g ./__init__.py
+          popd
+
+          language=uzb python3 vits-mms.py
+          mv model.onnx vits-mms-uzb-model.onnx
+          mv tokens.txt vits-mms-uzb-tokens.txt
+          ls -lh vits-mms-uzb-model.onnx vits-mms-uzb-tokens.txt
+
+      - name: Publish Uzbek TTS model to GitHub Release tts-models
+        if: steps.check-uzb.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create tts-models \
+            uzb_export/vits-mms-uzb-model.onnx \
+            uzb_export/vits-mms-uzb-tokens.txt \
+            --repo "${{ github.repository }}" \
+            --title "离线语音朗读模型（乌兹别克语）" \
+            --notes "由 facebook/mms-tts (uzb-script_cyrillic) 转换的 sherpa-onnx VITS 离线朗读模型"
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 90

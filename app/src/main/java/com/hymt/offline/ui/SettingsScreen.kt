@@ -40,15 +40,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hymt.offline.AsrDownloadState
 import com.hymt.offline.ModelStatus
+import com.hymt.offline.TtsDownloadState
 import com.hymt.offline.UiState
 import com.hymt.offline.data.AsrModelType
 import com.hymt.offline.data.HistoryItem
+import com.hymt.offline.data.TtsVoicePack
 
 @Composable
 fun SettingsScreen(
     state: UiState,
     onBack: () -> Unit,
     onToggleAutoSpeak: () -> Unit,
+    onDownloadTtsPack: (TtsVoicePack) -> Unit,
+    onCancelTtsDownload: () -> Unit,
+    onDeleteTtsPack: (TtsVoicePack) -> Unit,
     onToggleUseLocalAsr: () -> Unit,
     onSelectAsrModel: (AsrModelType) -> Unit,
     onCancelAsrDownload: () -> Unit,
@@ -128,11 +133,24 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "如果目标语言读不出来，说明当前语音引擎缺少该语言语音包。到系统「文字转语音」里把首选引擎换成 RHVoice 这类支持多语种的引擎即可。",
+                    text = "内置离线朗读语音包（下载后完全离线朗读，不依赖手机系统 TTS）：",
                     color = TextFaint,
                     fontSize = 11.sp,
                     lineHeight = 16.sp
                 )
+                Spacer(Modifier.height(8.dp))
+                TtsVoicePack.entries.forEachIndexed { idx, pack ->
+                    if (idx > 0) Spacer(Modifier.height(10.dp))
+                    TtsPackRow(
+                        pack = pack,
+                        installed = pack in state.installedTtsPacks,
+                        download = state.ttsDownload?.takeIf { it.pack == pack },
+                        anyDownloading = state.ttsDownload != null,
+                        onDownload = { onDownloadTtsPack(pack) },
+                        onCancel = onCancelTtsDownload,
+                        onDelete = { onDeleteTtsPack(pack) }
+                    )
+                }
             }
 
             Spacer(Modifier.height(12.dp))
@@ -296,6 +314,119 @@ fun SettingsScreen(
                 )
                 if (ttsEngines.isNotEmpty()) ServiceList(ttsEngines)
             }
+        }
+    }
+}
+
+@Composable
+private fun TtsPackRow(
+    pack: TtsVoicePack,
+    installed: Boolean,
+    download: TtsDownloadState?,
+    anyDownloading: Boolean,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(ChipShape)
+            .background(PanelTop.copy(alpha = 0.65f))
+            .padding(10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = pack.title,
+                    color = TextMain,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = pack.subtitle,
+                    color = TextFaint,
+                    fontSize = 11.sp
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            when {
+                download != null -> {
+                    Text(
+                        text = "取消",
+                        color = Danger,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clip(ChipShape)
+                            .clickable(onClick = onCancel)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+
+                installed -> {
+                    Text(
+                        text = "已就绪",
+                        color = Mint,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 6.dp)
+                    )
+                    Text(
+                        text = "删除",
+                        color = Danger,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clip(ChipShape)
+                            .clickable(onClick = onDelete)
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
+
+                else -> {
+                    Text(
+                        text = "下载",
+                        color = if (anyDownloading) TextFaint else Mint,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(ChipShape)
+                            .clickable(enabled = !anyDownloading, onClick = onDownload)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+        if (download != null) {
+            Spacer(Modifier.height(8.dp))
+            val fraction = if (download.total > 0) {
+                (download.done.toFloat() / download.total.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            LinearProgressIndicator(
+                progress = { fraction },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(ChipShape),
+                color = Mint,
+                trackColor = Panel
+            )
+            Spacer(Modifier.height(4.dp))
+            val doneMb = download.done / 1_000_000.0
+            val totalMb = if (download.total > 0) download.total / 1_000_000.0 else pack.approxMb.toDouble()
+            Text(
+                text = String.format(
+                    java.util.Locale.US,
+                    "下载中 %.0f%%（%.1f / %.0f MB）",
+                    fraction * 100f,
+                    doneMb,
+                    totalMb
+                ),
+                color = TextDim,
+                fontSize = 10.sp
+            )
         }
     }
 }

@@ -158,6 +158,32 @@ private fun RootScreen(vm: AppViewModel) {
         }
     }
 
+    val missingTtsPack = state.missingTtsPack
+    if (missingTtsPack != null) {
+        AlertDialog(
+            onDismissRequest = vm::dismissMissingTtsPack,
+            title = { Text("下载内置离线语音包") },
+            text = {
+                Text(
+                    "内置离线朗读不依赖手机系统语音引擎。下载「${missingTtsPack.title}」（约 ${missingTtsPack.approxMb} MB）后即可离线自动朗读。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.downloadTtsPack(missingTtsPack)
+                    showSettings = true
+                }) {
+                    Text("立即下载")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = vm::dismissMissingTtsPack) {
+                    Text("稍后")
+                }
+            }
+        )
+    }
+
     val speechIssue = state.speechIssue
     if (speechIssue != null) {
         AlertDialog(
@@ -279,6 +305,9 @@ private fun RootScreen(vm: AppViewModel) {
                     state = state,
                     onBack = { showSettings = false },
                     onToggleAutoSpeak = vm::toggleAutoSpeak,
+                    onDownloadTtsPack = vm::downloadTtsPack,
+                    onCancelTtsDownload = vm::cancelTtsDownload,
+                    onDeleteTtsPack = vm::deleteTtsPack,
                     onToggleUseLocalAsr = vm::toggleUseLocalAsr,
                     onSelectAsrModel = vm::selectAsrModel,
                     onCancelAsrDownload = vm::cancelAsrDownload,

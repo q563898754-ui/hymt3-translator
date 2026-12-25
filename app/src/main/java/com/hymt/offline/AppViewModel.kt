@@ -13,10 +13,13 @@ import com.hymt.offline.data.HistoryRepository
 import com.hymt.offline.data.Lang
 import com.hymt.offline.data.Languages
 import com.hymt.offline.data.ModelManager
+import com.hymt.offline.data.TtsModelManager
+import com.hymt.offline.data.TtsVoicePack
 import com.hymt.offline.llm.HyMtEngine
 import com.hymt.offline.llm.PromptBuilder
 import com.hymt.offline.speech.AudioRecorder
 import com.hymt.offline.speech.LocalAsrEngine
+import com.hymt.offline.speech.LocalTtsEngine
 import com.hymt.offline.speech.Speaker
 import com.hymt.offline.speech.VoiceInput
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +49,12 @@ data class AsrDownloadState(
     val total: Long
 )
 
+data class TtsDownloadState(
+    val pack: TtsVoicePack,
+    val done: Long,
+    val total: Long
+)
+
 data class UiState(
     val sourceLang: String = Languages.AUTO,
     val targetLang: String = "en",
@@ -56,6 +65,7 @@ data class UiState(
     val stats: String? = null,
     val listening: Boolean = false,
     val transcribing: Boolean = false,
+    val speaking: Boolean = false,
     val partial: String = "",
     val history: List<HistoryItem> = emptyList(),
     val message: String? = null,
@@ -67,7 +77,10 @@ data class UiState(
     val activeAsrModel: AsrModelType = AsrModelType.SENSE_VOICE,
     val installedAsrModels: Set<AsrModelType> = emptySet(),
     val asrDownload: AsrDownloadState? = null,
-    val needAsrSetup: Boolean = false
+    val needAsrSetup: Boolean = false,
+    val installedTtsPacks: Set<TtsVoicePack> = emptySet(),
+    val ttsDownload: TtsDownloadState? = null,
+    val missingTtsPack: TtsVoicePack? = null
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -76,6 +89,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val models = ModelManager(app)
     private val asrModels = AsrModelManager(app)
     private val localAsr = LocalAsrEngine(asrModels)
+    private val ttsModels = TtsModelManager(app)
+    private val localTts = LocalTtsEngine(ttsModels)
     private val audioRecorder = AudioRecorder()
     private val historyRepo = HistoryRepository(app)
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -89,7 +104,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             autoSpeak = prefs.getBoolean(KEY_AUTO_SPEAK, true),
             useLocalAsr = prefs.getBoolean(KEY_USE_LOCAL_ASR, true),
             activeAsrModel = AsrModelType.fromId(prefs.getString(KEY_ASR_MODEL, null)),
-            installedAsrModels = asrModels.installedSet()
+            installedAsrModels = asrModels.installedSet(),
+            installedTtsPacks = ttsModels.installedSet()
         )
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -98,11 +114,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var prepareJob: Job? = null
     private var asrDownloadJob: Job? = null
     private var asrTranscribeJob: Job? = null
+    private var ttsDownloadJob: Job? = null
+    private var ttsSpeakJob: Job? = null
     private var voice: VoiceInput? = null
     private var speaker: Speaker? = null
     private var manualSpeak = false
     private var lastProgressEmit = 0L
     private var lastAsrProgressEmit = 0L
+    private var lastTtsProgressEmit = 0L
 
     init {
         bootstrap()
@@ -587,20 +606,126 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun speakOutput() {
-        val current = _state.value
-        if (current.output.isBlank()) return
-        val localeTag = Languages.of(current.targetLang)?.localeTag ?: "en"
-        manualSpeak = true
-        ensureSpeaker().speak(current.output, localeTag)
+        speakInternal(manual = true)
     }
 
-    /** 自动朗读：失败只提示，不弹模态框，避免挡住整个界面 */
+    /** 自动朗读：优先内置离线 TTS，未下载时只轻提示，不弹模态框挡住界面 */
     private fun speakAuto() {
+        speakInternal(manual = false)
+    }
+
+    private fun speakInternal(manual: Boolean) {
         val current = _state.value
-        if (current.output.isBlank()) return
-        val localeTag = Languages.of(current.targetLang)?.localeTag ?: "en"
-        manualSpeak = false
-        ensureSpeaker().speak(current.output, localeTag)
+        val text = current.output.trim()
+        if (text.isEmpty()) return
+
+        val langCode = current.targetLang
+        val offlinePack = TtsVoicePack.forLanguage(langCode)
+
+        // 1. 优先走内置 sherpa-onnx 离线朗读（完全不依赖手机系统 TTS）
+        if (offlinePack != null && localTts.canSpeak(langCode)) {
+            ttsSpeakJob?.cancel()
+            localTts.stopPlayback()
+            ttsSpeakJob = viewModelScope.launch {
+                _state.update { it.copy(speaking = true) }
+                val outcome = withContext(Dispatchers.Default) {
+                    runCatching { localTts.speakBlocking(text, langCode) }
+                }
+                _state.update { it.copy(speaking = false) }
+                outcome.onFailure { e ->
+                    if (e !is kotlinx.coroutines.CancellationException) {
+                        _state.update {
+                            it.copy(message = "离线朗读失败：${e.message ?: "未知错误"}")
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // 2. 支持内置语音包（中/英/乌兹别克语）但尚未下载 → 引导一键下载
+        if (offlinePack != null) {
+            if (manual) {
+                _state.update { it.copy(missingTtsPack = offlinePack) }
+            } else {
+                _state.update {
+                    it.copy(message = "请先在设置中下载「${offlinePack.title}」以开启离线自动朗读")
+                }
+            }
+            return
+        }
+
+        // 3. 其它语种回退到系统 TTS / RHVoice
+        val localeTag = Languages.of(langCode)?.localeTag ?: "en"
+        manualSpeak = manual
+        ensureSpeaker().speak(text, localeTag)
+    }
+
+    fun downloadTtsPack(pack: TtsVoicePack) {
+        if (_state.value.ttsDownload != null) {
+            _state.update { it.copy(message = "已有语音包正在下载中") }
+            return
+        }
+        _state.update { it.copy(missingTtsPack = null) }
+        ttsDownloadJob?.cancel()
+        ttsDownloadJob = viewModelScope.launch {
+            _state.update { it.copy(ttsDownload = TtsDownloadState(pack, 0L, -1L)) }
+            val result = runCatching {
+                ttsModels.download(pack) { done, total ->
+                    val now = SystemClock.elapsedRealtime()
+                    if (done > 0 && now - lastTtsProgressEmit < 200 && (total <= 0 || done < total)) {
+                        return@download
+                    }
+                    lastTtsProgressEmit = now
+                    _state.update {
+                        it.copy(ttsDownload = TtsDownloadState(pack, done, total))
+                    }
+                }
+            }
+            result.onSuccess {
+                _state.update {
+                    it.copy(
+                        ttsDownload = null,
+                        installedTtsPacks = ttsModels.installedSet(),
+                        message = "${pack.title} 下载完成，现在可直接离线朗读"
+                    )
+                }
+            }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) {
+                    _state.update { it.copy(ttsDownload = null) }
+                    return@launch
+                }
+                _state.update {
+                    it.copy(
+                        ttsDownload = null,
+                        message = "语音包下载失败：${e.message ?: "网络不可用"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelTtsDownload() {
+        ttsDownloadJob?.cancel()
+        ttsDownloadJob = null
+        _state.update { it.copy(ttsDownload = null, message = "已取消语音包下载") }
+    }
+
+    fun deleteTtsPack(pack: TtsVoicePack) {
+        viewModelScope.launch(Dispatchers.IO) {
+            localTts.release()
+            ttsModels.delete(pack)
+            _state.update {
+                it.copy(
+                    installedTtsPacks = ttsModels.installedSet(),
+                    message = "已删除 ${pack.title}"
+                )
+            }
+        }
+    }
+
+    fun dismissMissingTtsPack() {
+        _state.update { it.copy(missingTtsPack = null) }
     }
 
     /** 对讲机模式的核心开关：译文生成完自动朗读给对方听 */
@@ -675,6 +800,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         super.onCleared()
         audioRecorder.cancel()
         localAsr.release()
+        localTts.release()
         voice?.release()
         speaker?.release()
         engine.close()
