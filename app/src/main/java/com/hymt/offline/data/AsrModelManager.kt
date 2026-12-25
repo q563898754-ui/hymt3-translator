@@ -22,11 +22,11 @@ enum class AsrModelType(
         subtitle = "中/英/日/韩/粤 · 极速识别 · 约 228 MB",
         approxMb = 228
     ),
-    WHISPER_BASE(
-        id = "whisper_base",
-        title = "Whisper Base",
-        subtitle = "99 语种含乌兹别克语 · 约 153 MB",
-        approxMb = 153
+    WHISPER_SMALL(
+        id = "whisper_small",
+        title = "Whisper Small（高精度）",
+        subtitle = "99 语种含乌兹别克语 · 自动辨语种更稳 · 约 358 MB",
+        approxMb = 358
     );
 
     companion object {
@@ -193,23 +193,23 @@ class AsrModelManager(private val context: Context) {
             )
         )
 
-        AsrModelType.WHISPER_BASE -> listOf(
+        AsrModelType.WHISPER_SMALL -> listOf(
             RemoteFile(
                 fileName = WHISPER_ENCODER,
-                minBytes = 20_000_000L,
-                approxBytes = 29_120_534L,
+                minBytes = 90_000_000L,
+                approxBytes = 112_442_483L,
                 urls = listOf(
-                    "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-encoder.int8.onnx",
-                    "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-encoder.int8.onnx"
+                    "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-encoder.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-encoder.int8.onnx"
                 )
             ),
             RemoteFile(
                 fileName = WHISPER_DECODER,
-                minBytes = 100_000_000L,
-                approxBytes = 130_672_026L,
+                minBytes = 220_000_000L,
+                approxBytes = 262_226_114L,
                 urls = listOf(
-                    "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-decoder.int8.onnx",
-                    "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-decoder.int8.onnx"
+                    "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-decoder.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-decoder.int8.onnx"
                 )
             ),
             RemoteFile(
@@ -217,8 +217,8 @@ class AsrModelManager(private val context: Context) {
                 minBytes = 500_000L,
                 approxBytes = 816_730L,
                 urls = listOf(
-                    "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-tokens.txt",
-                    "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-tokens.txt"
+                    "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-tokens.txt",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-tokens.txt"
                 )
             )
         )
@@ -228,8 +228,8 @@ class AsrModelManager(private val context: Context) {
         const val SENSE_VOICE_MODEL = "model.int8.onnx"
         const val SENSE_VOICE_TOKENS = "tokens.txt"
 
-        const val WHISPER_ENCODER = "base-encoder.int8.onnx"
-        const val WHISPER_DECODER = "base-decoder.int8.onnx"
-        const val WHISPER_TOKENS = "base-tokens.txt"
+        const val WHISPER_ENCODER = "small-encoder.int8.onnx"
+        const val WHISPER_DECODER = "small-decoder.int8.onnx"
+        const val WHISPER_TOKENS = "small-tokens.txt"
     }
 }

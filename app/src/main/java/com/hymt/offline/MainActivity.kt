@@ -300,14 +300,14 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity, shareTick:
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "• Whisper Base（约 153 MB）：支持含乌兹别克语在内的 99 种语言",
+                        text = "• Whisper Small 高精度（约 358 MB）：支持含乌兹别克语在内的 99 种语言",
                         fontSize = 13.sp
                     )
                     Text(
-                        text = "下载 Whisper Base（含乌兹别克语）",
+                        text = "下载 Whisper Small（含乌兹别克语）",
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier
-                            .clickable { vm.downloadAsrModel(AsrModelType.WHISPER_BASE) }
+                            .clickable { vm.downloadAsrModel(AsrModelType.WHISPER_SMALL) }
                             .padding(top = 12.dp)
                     )
                 }
@@ -409,6 +409,7 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity, shareTick:
                                 onVoiceTurn = onVoiceTurn,
                                 onToggleContinuous = onToggleContinuous,
                                 onToggleContinuousMute = vm::toggleContinuousMuteSpeak,
+                                onSetContinuousTarget = vm::setContinuousTarget,
                                 onRequestMicPermission = {
                                     micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 },

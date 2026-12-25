@@ -96,7 +96,7 @@ class LocalAsrEngine(private val modelManager: AsrModelManager) {
                 )
             }
 
-            AsrModelType.WHISPER_BASE -> {
+            AsrModelType.WHISPER_SMALL -> {
                 val encoderPath = modelManager.fileOf(type, AsrModelManager.WHISPER_ENCODER).absolutePath
                 val decoderPath = modelManager.fileOf(type, AsrModelManager.WHISPER_DECODER).absolutePath
                 val tokensPath = modelManager.fileOf(type, AsrModelManager.WHISPER_TOKENS).absolutePath
@@ -131,7 +131,7 @@ class LocalAsrEngine(private val modelManager: AsrModelManager) {
         // SenseVoice 使用 auto 可在 zh/en/ja/ko/yue 间免重载切换，避免多轮对讲重复加载权重
         AsrModelType.SENSE_VOICE -> "auto"
 
-        AsrModelType.WHISPER_BASE -> when {
+        AsrModelType.WHISPER_SMALL -> when {
             sourceLang == Languages.AUTO -> ""
             sourceLang == "zh-TR" -> "zh"
             sourceLang == "yue" -> "yue"
@@ -155,10 +155,26 @@ class LocalAsrEngine(private val modelManager: AsrModelManager) {
     companion object {
         private val SPECIAL_TOKEN_REGEX = Regex("<\\|[^|]+\\|>")
         private val LANG_TAG_REGEX = Regex("<\\|([a-zA-Z]{2,3})\\|>")
+        private val BRACKET_ONLY_REGEX = Regex("^[\\[\\(（【].*[\\]\\)）】]$")
         private val SENSE_VOICE_LANGS = setOf("zh", "zh-TR", "en", "ja", "ko", "yue")
+        private val HALLUCINATIONS = setOf(
+            "blank_audio", "inaudible", "music", "applause", "laughter", "silence",
+            "听不见", "音乐", "掌声", "笑声", "静音"
+        )
 
         /** 判断某语言是否适合优先走极速 SenseVoice-Small */
         fun prefersSenseVoice(langCode: String): Boolean =
             langCode == Languages.AUTO || langCode in SENSE_VOICE_LANGS
+
+        /** 过滤 Whisper / SenseVoice 在静音或底噪下的常见幻觉文本 */
+        fun isNoiseOrHallucination(text: String): Boolean {
+            val t = text.trim()
+            if (t.isEmpty()) return true
+            if (BRACKET_ONLY_REGEX.matches(t)) return true
+            val stripped = t.trim('[', ']', '(', ')', '（', '）', '【', '】', '.', '。', '!', '！', '?', '？', ',', '，', ' ')
+            if (stripped.isEmpty()) return true
+            if (stripped.lowercase() in HALLUCINATIONS) return true
+            return false
+        }
     }
 }

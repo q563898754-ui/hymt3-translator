@@ -53,6 +53,8 @@ enum class PickerTarget { SOURCE, TARGET }
 
 enum class SpeakerSide { MINE, PARTNER }
 
+enum class ContinuousListenTarget { AUTO, MINE, PARTNER }
+
 enum class VoicePhase { IDLE, LISTENING, TRANSCRIBING, TRANSLATING, SPEAKING }
 
 data class ConversationTurn(
@@ -99,6 +101,7 @@ data class UiState(
     val continuousElapsedSec: Long = 0L,
     val continuousPendingCount: Int = 0,
     val continuousMuteSpeak: Boolean = true,
+    val continuousTarget: ContinuousListenTarget = ContinuousListenTarget.AUTO,
     val history: List<HistoryItem> = emptyList(),
     val message: String? = null,
     val picker: PickerTarget? = null,
@@ -795,6 +798,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(continuousMuteSpeak = !it.continuousMuteSpeak) }
     }
 
+    fun setContinuousTarget(target: ContinuousListenTarget) {
+        _state.update { it.copy(continuousTarget = target) }
+    }
+
     fun toggleContinuousConversation() {
         if (_state.value.continuousActive) {
             stopContinuousConversation()
@@ -826,17 +833,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val bothSenseVoice = LocalAsrEngine.prefersSenseVoice(mineLang) &&
             LocalAsrEngine.prefersSenseVoice(partnerLang)
 
-        val modelType = when {
+        val defaultModel = when {
             bothSenseVoice && AsrModelType.SENSE_VOICE in installed -> AsrModelType.SENSE_VOICE
-            AsrModelType.WHISPER_BASE in installed -> AsrModelType.WHISPER_BASE
-            else -> {
-                _state.update {
-                    it.copy(
-                        message = "当前语言对包含小语种，请先在设置中下载 Whisper Base（约 153 MB）以开启连续自动识别"
-                    )
-                }
-                return
+            AsrModelType.WHISPER_SMALL in installed -> AsrModelType.WHISPER_SMALL
+            AsrModelType.SENSE_VOICE in installed -> AsrModelType.SENSE_VOICE
+            else -> null
+        }
+        if (defaultModel == null) {
+            _state.update { it.copy(needAsrSetup = true) }
+            return
+        }
+
+        // 若包含乌兹别克语但未装 Whisper Small，默认锁定己方语言（如中文走 SenseVoice）并提醒
+        val initialTarget = if (!bothSenseVoice && AsrModelType.WHISPER_SMALL !in installed) {
+            _state.update {
+                it.copy(message = "未安装 Whisper Small，已默认锁定中文端（SenseVoice）；下载 Whisper Small 后支持双语自动辨识")
             }
+            ContinuousListenTarget.MINE
+        } else {
+            _state.value.continuousTarget
         }
 
         val ch = Channel<FloatArray>(capacity = 8)
@@ -849,7 +864,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 continuousActive = true,
                 continuousElapsedSec = 0L,
                 continuousPendingCount = 0,
-                activeAsrUsed = modelType,
+                continuousTarget = initialTarget,
+                activeAsrUsed = defaultModel,
                 voicePhase = VoicePhase.LISTENING,
                 partial = "连续监听中（不限时）…",
                 voiceLiveOutput = "",
@@ -882,7 +898,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         continuousConsumerJob = viewModelScope.launch {
             try {
                 for (segment in ch) {
-                    processContinuousSegment(segment, modelType)
+                    processContinuousSegment(segment)
                     _state.update {
                         it.copy(continuousPendingCount = (it.continuousPendingCount - 1).coerceAtLeast(0))
                     }
@@ -927,18 +943,50 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun processContinuousSegment(samples: FloatArray, modelType: AsrModelType) {
+    private suspend fun processContinuousSegment(samples: FloatArray) {
         val (mineLang, partnerLang) = voicePairLanguages()
-        _state.update { it.copy(transcribing = true, voicePhase = VoicePhase.TRANSCRIBING) }
+        val listenTarget = _state.value.continuousTarget
+        val installed = asrModels.installedSet()
+        if (installed.isEmpty()) return
+
+        // 按连续模式所选监听方向动态选择最稳模型与显式语种
+        val (modelType, explicitLang) = when (listenTarget) {
+            ContinuousListenTarget.MINE -> {
+                val m = resolveAsrModelFor(mineLang) ?: return
+                m to mineLang
+            }
+            ContinuousListenTarget.PARTNER -> {
+                val m = resolveAsrModelFor(partnerLang) ?: return
+                m to partnerLang
+            }
+            ContinuousListenTarget.AUTO -> {
+                val bothSv = LocalAsrEngine.prefersSenseVoice(mineLang) &&
+                    LocalAsrEngine.prefersSenseVoice(partnerLang)
+                val m = when {
+                    bothSv && AsrModelType.SENSE_VOICE in installed -> AsrModelType.SENSE_VOICE
+                    AsrModelType.WHISPER_SMALL in installed -> AsrModelType.WHISPER_SMALL
+                    else -> installed.first()
+                }
+                m to Languages.AUTO
+            }
+        }
+
+        _state.update {
+            it.copy(
+                transcribing = true,
+                activeAsrUsed = modelType,
+                voicePhase = VoicePhase.TRANSCRIBING
+            )
+        }
 
         val asrRes = withContext(Dispatchers.Default) {
             runCatching {
-                localAsr.transcribeWithLang(samples, AudioRecorder.SAMPLE_RATE, modelType, Languages.AUTO)
+                localAsr.transcribeWithLang(samples, AudioRecorder.SAMPLE_RATE, modelType, explicitLang)
             }
         }.getOrNull()
 
         val text = asrRes?.text?.trim().orEmpty()
-        if (text.isBlank()) {
+        if (LocalAsrEngine.isNoiseOrHallucination(text)) {
             _state.update {
                 it.copy(
                     transcribing = false,
@@ -948,7 +996,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        val side = classifyPairSpeaker(asrRes?.detectedLang.orEmpty(), text, mineLang, partnerLang)
+        val side = when (listenTarget) {
+            ContinuousListenTarget.MINE -> SpeakerSide.MINE
+            ContinuousListenTarget.PARTNER -> SpeakerSide.PARTNER
+            ContinuousListenTarget.AUTO ->
+                classifyPairSpeaker(asrRes?.detectedLang.orEmpty(), text, mineLang, partnerLang)
+        }
         val srcLang = if (side == SpeakerSide.MINE) mineLang else partnerLang
         val tgtLang = if (side == SpeakerSide.MINE) partnerLang else mineLang
         val target = Languages.of(tgtLang) ?: return
@@ -1255,7 +1308,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val preferred = if (LocalAsrEngine.prefersSenseVoice(langCode)) {
             AsrModelType.SENSE_VOICE
         } else {
-            AsrModelType.WHISPER_BASE
+            AsrModelType.WHISPER_SMALL
         }
         return when {
             preferred in installed -> preferred

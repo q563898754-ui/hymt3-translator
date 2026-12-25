@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.hymt.offline.ContinuousListenTarget
 import com.hymt.offline.ConversationTurn
 import com.hymt.offline.SpeakerSide
 import com.hymt.offline.UiState
@@ -105,6 +106,7 @@ fun VoiceScreen(
     onVoiceTurn: (SpeakerSide) -> Unit,
     onToggleContinuous: () -> Unit,
     onToggleContinuousMute: () -> Unit,
+    onSetContinuousTarget: (ContinuousListenTarget) -> Unit,
     onRequestMicPermission: () -> Unit,
     onStopSpeaking: () -> Unit,
     onReplayTurn: (ConversationTurn) -> Unit,
@@ -281,6 +283,38 @@ fun VoiceScreen(
             }
 
             Spacer(Modifier.height(8.dp))
+
+            // 连续对话运行时，顶部提供一键切换「自动双语 / 听中文 / 听乌语」（零中断切换）
+            AnimatedVisibility(visible = state.continuousActive) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ContinuousTargetChip(
+                        label = "自动双语",
+                        selected = state.continuousTarget == ContinuousListenTarget.AUTO,
+                        accent = Amber,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onSetContinuousTarget(ContinuousListenTarget.AUTO) }
+                    )
+                    ContinuousTargetChip(
+                        label = "听$mineLabel",
+                        selected = state.continuousTarget == ContinuousListenTarget.MINE,
+                        accent = Mint,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onSetContinuousTarget(ContinuousListenTarget.MINE) }
+                    )
+                    ContinuousTargetChip(
+                        label = "听$partnerLabel",
+                        selected = state.continuousTarget == ContinuousListenTarget.PARTNER,
+                        accent = Sky,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onSetContinuousTarget(ContinuousListenTarget.PARTNER) }
+                    )
+                }
+            }
 
             // 空闲时提供一键开启「无限时长连续对话」2.5D 液态玻璃入口胶囊
             AnimatedVisibility(visible = !state.continuousActive && state.voicePhase == VoicePhase.IDLE) {
@@ -720,6 +754,38 @@ private fun EmptyVoiceStage(
             fontSize = 13.sp,
             lineHeight = 21.sp,
             textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun ContinuousTargetChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .tactile25DSurface(
+                shape = CircleShape,
+                accentGlow = if (selected) accent else null,
+                elevation = if (selected) 10.dp else 4.dp,
+                topColor = if (selected) accent.copy(alpha = 0.24f) else Color(0xB8222631),
+                bottomColor = if (selected) accent.copy(alpha = 0.12f) else Color(0xC413161D)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = if (selected) accent else TextDim,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

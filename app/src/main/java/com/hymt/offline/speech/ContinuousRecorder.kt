@@ -72,6 +72,7 @@ class ContinuousRecorder {
             var speechMs = 0L
             var silenceMs = 0L
             var segmentMs = 0L
+            var segmentPeakRms = 0f
             var totalMs = 0L
             var lastTickSec = -1L
             var sawNonZero = false
@@ -103,7 +104,7 @@ class ContinuousRecorder {
                     // 外放朗读避让回声：直接丢弃样本并重置当前静音状态与预录音缓冲
                     if (mutedForPlayback) {
                         peakRmsBits.set(0)
-                        if (inSpeech && segment.size >= MIN_EMIT_SAMPLES) {
+                        if (inSpeech && segment.size >= MIN_EMIT_SAMPLES && segmentPeakRms >= MIN_PEAK_RMS) {
                             onSegmentReady(segment.toFloatArray())
                         }
                         segment.clear()
@@ -111,6 +112,7 @@ class ContinuousRecorder {
                         speechMs = 0L
                         silenceMs = 0L
                         segmentMs = 0L
+                        segmentPeakRms = 0f
                         preRollPos = 0
                         preRollFilled = false
                         continue
@@ -140,6 +142,7 @@ class ContinuousRecorder {
                             speechMs = chunkMs
                             silenceMs = 0L
                             segmentMs = 0L
+                            segmentPeakRms = rms
                             segment.clear()
                             if (preRollFilled) {
                                 for (k in preRollPos until PRE_ROLL_SAMPLES) segment.add(preRoll[k])
@@ -161,6 +164,7 @@ class ContinuousRecorder {
                     } else {
                         for (i in 0 until read) segment.add(readBuf[i] / 32768.0f)
                         segmentMs += chunkMs
+                        if (rms > segmentPeakRms) segmentPeakRms = rms
 
                         if (speaking) {
                             speechMs += chunkMs
@@ -172,7 +176,7 @@ class ContinuousRecorder {
                         val reachedPause = speechMs >= MIN_SPEECH_MS && silenceMs >= SILENCE_CUT_MS
                         val reachedHardWindow = segmentMs >= MAX_SEGMENT_MS
                         if (reachedPause || reachedHardWindow) {
-                            if (segment.size >= MIN_EMIT_SAMPLES) {
+                            if (segment.size >= MIN_EMIT_SAMPLES && segmentPeakRms >= MIN_PEAK_RMS) {
                                 onSegmentReady(segment.toFloatArray())
                             }
                             segment.clear()
@@ -180,6 +184,7 @@ class ContinuousRecorder {
                             speechMs = 0L
                             silenceMs = 0L
                             segmentMs = 0L
+                            segmentPeakRms = 0f
                             preRollPos = 0
                             preRollFilled = false
                         }
@@ -263,7 +268,8 @@ class ContinuousRecorder {
         private const val CHUNK_SAMPLES = 640 // 40ms
         private const val PRE_ROLL_SAMPLES = AudioRecorder.SAMPLE_RATE * 320 / 1000 // 320ms
         private const val MIN_EMIT_SAMPLES = AudioRecorder.SAMPLE_RATE * 450 / 1000 // >=0.45s
-        private const val SPEECH_RMS_THRESHOLD = 0.018f
+        private const val SPEECH_RMS_THRESHOLD = 0.025f
+        private const val MIN_PEAK_RMS = 0.042f
         private const val MIN_SPEECH_MS = 320L
         private const val SILENCE_CUT_MS = 950L
         private const val MAX_SEGMENT_MS = 22_000L // 22s 强制切段，实现无限总时长
