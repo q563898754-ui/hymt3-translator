@@ -10,11 +10,16 @@ import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 
+data class AsrResult(
+    val text: String,
+    val detectedLang: String
+)
+
 /**
  * 基于 sherpa-onnx 的本地离线语音识别引擎（单槽位加载，保护 8GB 内存设备）。
  *
  * - [AsrModelType.SENSE_VOICE]：始终以 `language = "auto"` 加载，覆盖中/英/日/韩/粤且切语种零重载。
- * - [AsrModelType.WHISPER_BASE]：覆盖 99 语种（含乌兹别克语 `uz`），按目标语言精准解码。
+ * - [AsrModelType.WHISPER_BASE]：覆盖 99 语种（含乌兹别克语 `uz`），支持指定语种或空串自动语种检测。
  */
 class LocalAsrEngine(private val modelManager: AsrModelManager) {
 
@@ -28,15 +33,28 @@ class LocalAsrEngine(private val modelManager: AsrModelManager) {
         sampleRate: Int,
         type: AsrModelType,
         sourceLang: String
-    ): String = synchronized(lock) {
+    ): String = transcribeWithLang(samples, sampleRate, type, sourceLang).text
+
+    /** 返回清洗后的文本以及模型识别出的语种标签（如 "zh" / "en" / "uz"） */
+    fun transcribeWithLang(
+        samples: FloatArray,
+        sampleRate: Int,
+        type: AsrModelType,
+        sourceLang: String
+    ): AsrResult = synchronized(lock) {
         val targetLang = mapLanguage(type, sourceLang)
         val rec = ensureLoaded(type, targetLang)
         val stream = rec.createStream()
         try {
             stream.acceptWaveform(samples, sampleRate)
             rec.decode(stream)
-            val raw = rec.getResult(stream).text
-            cleanText(raw)
+            val res = rec.getResult(stream)
+            val cleanedLang = res.lang.replace(SPECIAL_TOKEN_REGEX, "").trim().lowercase()
+                .ifEmpty { extractLangTag(res.lang) }
+            AsrResult(
+                text = cleanText(res.text),
+                detectedLang = cleanedLang
+            )
         } finally {
             stream.release()
         }
@@ -129,8 +147,14 @@ class LocalAsrEngine(private val modelManager: AsrModelManager) {
     private fun cleanText(raw: String): String =
         raw.replace(SPECIAL_TOKEN_REGEX, "").trim()
 
+    private fun extractLangTag(raw: String): String {
+        val m = LANG_TAG_REGEX.find(raw) ?: return ""
+        return m.groupValues.getOrNull(1)?.lowercase() ?: ""
+    }
+
     companion object {
         private val SPECIAL_TOKEN_REGEX = Regex("<\\|[^|]+\\|>")
+        private val LANG_TAG_REGEX = Regex("<\\|([a-zA-Z]{2,3})\\|>")
         private val SENSE_VOICE_LANGS = setOf("zh", "zh-TR", "en", "ja", "ko", "yue")
 
         /** 判断某语言是否适合优先走极速 SenseVoice-Small */

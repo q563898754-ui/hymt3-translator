@@ -22,6 +22,7 @@ import com.hymt.offline.data.TtsVoicePack
 import com.hymt.offline.llm.HyMtEngine
 import com.hymt.offline.llm.PromptBuilder
 import com.hymt.offline.speech.AudioRecorder
+import com.hymt.offline.speech.ContinuousRecorder
 import com.hymt.offline.speech.LocalAsrEngine
 import com.hymt.offline.speech.LocalTtsEngine
 import com.hymt.offline.speech.Speaker
@@ -30,6 +31,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -93,6 +95,10 @@ data class UiState(
     val activeAsrUsed: AsrModelType? = null,
     val voiceTurns: List<ConversationTurn> = emptyList(),
     val voiceLiveOutput: String = "",
+    val continuousActive: Boolean = false,
+    val continuousElapsedSec: Long = 0L,
+    val continuousPendingCount: Int = 0,
+    val continuousMuteSpeak: Boolean = true,
     val history: List<HistoryItem> = emptyList(),
     val message: String? = null,
     val picker: PickerTarget? = null,
@@ -118,6 +124,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val ttsModels = TtsModelManager(app)
     private val localTts = LocalTtsEngine(ttsModels)
     private val audioRecorder = AudioRecorder()
+    private val continuousRecorder = ContinuousRecorder()
     private val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val historyRepo = HistoryRepository(app)
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -141,6 +148,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var prepareJob: Job? = null
     private var asrDownloadJob: Job? = null
     private var asrTranscribeJob: Job? = null
+    private var retranslateJob: Job? = null
+    private var continuousConsumerJob: Job? = null
+    private var continuousChannel: Channel<FloatArray>? = null
+    private var continuousFocusToken: AudioFocusRequest? = null
     private var ttsDownloadJob: Job? = null
     private var ttsSpeakJob: Job? = null
     private var voice: VoiceInput? = null
@@ -157,7 +168,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 供 UI 层 60fps 声波直接消费的峰值 RMS（0f..1f，零重组） */
-    fun consumeMicPeakRms(): Float = audioRecorder.consumePeakRms()
+    fun consumeMicPeakRms(): Float =
+        if (_state.value.continuousActive) continuousRecorder.consumePeakRms()
+        else audioRecorder.consumePeakRms()
 
     /** 响应系统低内存回调，主动释放闲置的 ASR / TTS ONNX 会话保护 8GB 机型 */
     fun onTrimMemory(level: Int) {
@@ -271,11 +284,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 安全删除模型：先取消并等待正在进行的全部 JNI 推理结束，再关闭原生句柄，防止 SIGSEGV */
     fun deleteModel() {
         viewModelScope.launch {
+            val consumerJob = continuousConsumerJob
+            stopContinuousConversation()
             engine.cancel()
+            localTts.stopPlayback()
             translateJob?.cancelAndJoin()
             translateJob = null
             asrTranscribeJob?.cancelAndJoin()
             asrTranscribeJob = null
+            retranslateJob?.cancelAndJoin()
+            retranslateJob = null
+            consumerJob?.cancelAndJoin()
             withContext(Dispatchers.IO) {
                 engine.close()
                 models.deleteModel()
@@ -488,6 +507,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * - 点击空闲状态下的己方/对方按钮 → 自动打断朗读 → 按语种自动路由 SenseVoice/Whisper → 翻译 → 自动朗读
      */
     fun toggleVoiceTurn(side: SpeakerSide) {
+        if (_state.value.continuousActive) {
+            stopContinuousConversation()
+        }
         val current = _state.value
         if (current.voicePhase == VoicePhase.TRANSCRIBING || current.voicePhase == VoicePhase.TRANSLATING) {
             return
@@ -767,6 +789,345 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(voiceTurns = emptyList(), voiceLiveOutput = "") }
     }
 
+    // ---------------------------------------------------------------- 无限时长免按键连续对话
+
+    fun toggleContinuousMuteSpeak() {
+        _state.update { it.copy(continuousMuteSpeak = !it.continuousMuteSpeak) }
+    }
+
+    fun toggleContinuousConversation() {
+        if (_state.value.continuousActive) {
+            stopContinuousConversation()
+            return
+        }
+        startContinuousConversation()
+    }
+
+    private fun startContinuousConversation() {
+        if (_state.value.modelStatus != ModelStatus.Ready) {
+            _state.update { it.copy(message = "请先准备 Hy-MT3-1.8B 模型") }
+            return
+        }
+        cancelVoiceListening()
+        stopSpeaking()
+        engine.cancel()
+        translateJob?.cancel()
+        asrTranscribeJob?.cancel()
+        retranslateJob?.cancel()
+
+        val (mineLang, partnerLang) = voicePairLanguages()
+        val installed = asrModels.installedSet()
+        _state.update { it.copy(installedAsrModels = installed) }
+        if (installed.isEmpty()) {
+            _state.update { it.copy(needAsrSetup = true) }
+            return
+        }
+
+        val bothSenseVoice = LocalAsrEngine.prefersSenseVoice(mineLang) &&
+            LocalAsrEngine.prefersSenseVoice(partnerLang)
+
+        val modelType = when {
+            bothSenseVoice && AsrModelType.SENSE_VOICE in installed -> AsrModelType.SENSE_VOICE
+            AsrModelType.WHISPER_BASE in installed -> AsrModelType.WHISPER_BASE
+            else -> {
+                _state.update {
+                    it.copy(
+                        message = "当前语言对包含小语种，请先在设置中下载 Whisper Base（约 153 MB）以开启连续自动识别"
+                    )
+                }
+                return
+            }
+        }
+
+        val ch = Channel<FloatArray>(capacity = 8)
+        continuousChannel = ch
+        continuousFocusToken = requestAudioFocus()
+        continuousRecorder.mutedForPlayback = false
+
+        _state.update {
+            it.copy(
+                continuousActive = true,
+                continuousElapsedSec = 0L,
+                continuousPendingCount = 0,
+                activeAsrUsed = modelType,
+                voicePhase = VoicePhase.LISTENING,
+                partial = "连续监听中（不限时）…",
+                voiceLiveOutput = "",
+                message = null
+            )
+        }
+
+        continuousRecorder.start(
+            scope = viewModelScope,
+            onTick = { elapsedSec, speaking ->
+                _state.update {
+                    if (!it.continuousActive) it else it.copy(
+                        continuousElapsedSec = elapsedSec,
+                        partial = if (speaking) "检测到说话…" else "持续监听中…"
+                    )
+                }
+            },
+            onSegmentReady = { segment ->
+                if (ch.trySend(segment).isSuccess) {
+                    _state.update { it.copy(continuousPendingCount = it.continuousPendingCount + 1) }
+                }
+            },
+            onError = { msg ->
+                stopContinuousConversation()
+                _state.update { it.copy(message = msg) }
+            }
+        )
+
+        continuousConsumerJob?.cancel()
+        continuousConsumerJob = viewModelScope.launch {
+            try {
+                for (segment in ch) {
+                    processContinuousSegment(segment, modelType)
+                    _state.update {
+                        it.copy(continuousPendingCount = (it.continuousPendingCount - 1).coerceAtLeast(0))
+                    }
+                }
+            } finally {
+                _state.update {
+                    it.copy(
+                        continuousPendingCount = 0,
+                        translating = false,
+                        transcribing = false,
+                        voiceLiveOutput = ""
+                    )
+                }
+            }
+        }
+    }
+
+    fun stopContinuousConversation() {
+        continuousRecorder.stop()
+        continuousRecorder.mutedForPlayback = false
+        continuousChannel?.close()
+        continuousChannel = null
+        engine.cancel()
+        localTts.stopPlayback()
+        continuousConsumerJob?.cancel()
+        continuousConsumerJob = null
+        abandonAudioFocus(continuousFocusToken)
+        continuousFocusToken = null
+        _state.update {
+            it.copy(
+                continuousActive = false,
+                continuousElapsedSec = 0L,
+                continuousPendingCount = 0,
+                listening = false,
+                transcribing = false,
+                translating = false,
+                voicePhase = VoicePhase.IDLE,
+                activeSpeakerSide = null,
+                partial = "",
+                voiceLiveOutput = ""
+            )
+        }
+    }
+
+    private suspend fun processContinuousSegment(samples: FloatArray, modelType: AsrModelType) {
+        val (mineLang, partnerLang) = voicePairLanguages()
+        _state.update { it.copy(transcribing = true, voicePhase = VoicePhase.TRANSCRIBING) }
+
+        val asrRes = withContext(Dispatchers.Default) {
+            runCatching {
+                localAsr.transcribeWithLang(samples, AudioRecorder.SAMPLE_RATE, modelType, Languages.AUTO)
+            }
+        }.getOrNull()
+
+        val text = asrRes?.text?.trim().orEmpty()
+        if (text.isBlank()) {
+            _state.update {
+                it.copy(
+                    transcribing = false,
+                    voicePhase = if (it.continuousActive) VoicePhase.LISTENING else VoicePhase.IDLE
+                )
+            }
+            return
+        }
+
+        val side = classifyPairSpeaker(asrRes?.detectedLang.orEmpty(), text, mineLang, partnerLang)
+        val srcLang = if (side == SpeakerSide.MINE) mineLang else partnerLang
+        val tgtLang = if (side == SpeakerSide.MINE) partnerLang else mineLang
+        val target = Languages.of(tgtLang) ?: return
+
+        _state.update {
+            it.copy(
+                transcribing = false,
+                translating = true,
+                activeSpeakerSide = side,
+                voicePhase = VoicePhase.TRANSLATING,
+                partial = text,
+                voiceLiveOutput = ""
+            )
+        }
+
+        val prompt = PromptBuilder.build(target.zh, text)
+        val builder = StringBuilder()
+        val startedAt = SystemClock.elapsedRealtime()
+        var deltas = 0
+
+        val outcome = withContext(Dispatchers.Default) {
+            runCatching {
+                engine.translate(prompt, MAX_NEW_TOKENS) { delta ->
+                    deltas += 1
+                    builder.append(delta)
+                    val snap = builder.toString()
+                    _state.update { it.copy(voiceLiveOutput = snap) }
+                }
+            }
+        }
+
+        val outText = builder.toString().trim()
+        val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+        if (outcome.isSuccess && outText.isNotEmpty()) {
+            val seconds = (elapsedMs / 1000.0).coerceAtLeast(0.001)
+            val stats = String.format(
+                Locale.US, "%.1f tok/s · %.1fs",
+                if (deltas > 0) deltas / seconds else 0.0, seconds
+            )
+            val turn = ConversationTurn(
+                id = System.currentTimeMillis(),
+                side = side,
+                sourceLang = srcLang,
+                targetLang = tgtLang,
+                sourceText = text,
+                targetText = outText,
+                stats = stats
+            )
+            _state.update {
+                it.copy(
+                    translating = false,
+                    voiceLiveOutput = "",
+                    voiceTurns = (it.voiceTurns + turn).takeLast(60),
+                    voicePhase = if (it.continuousActive) VoicePhase.LISTENING else VoicePhase.IDLE
+                )
+            }
+            recordHistory(srcLang, tgtLang, text, outText)
+
+            // 连续模式下仅在未开启静音字幕时朗读，且播报期间自动静音麦克风防回声
+            if (!_state.value.continuousMuteSpeak && _state.value.autoSpeak) {
+                val pack = TtsVoicePack.forLanguage(tgtLang)
+                if (pack != null && localTts.canSpeak(tgtLang)) {
+                    continuousRecorder.mutedForPlayback = true
+                    _state.update { it.copy(speaking = true, voicePhase = VoicePhase.SPEAKING) }
+                    try {
+                        withContext(Dispatchers.Default) {
+                            runCatching { localTts.speakBlocking(outText, tgtLang) }
+                        }
+                    } finally {
+                        continuousRecorder.mutedForPlayback = false
+                        _state.update {
+                            it.copy(
+                                speaking = false,
+                                voicePhase = if (it.continuousActive) VoicePhase.LISTENING else VoicePhase.IDLE
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            _state.update {
+                it.copy(
+                    translating = false,
+                    voiceLiveOutput = "",
+                    voicePhase = if (it.continuousActive) VoicePhase.LISTENING else VoicePhase.IDLE
+                )
+            }
+        }
+    }
+
+    /** 短词语种误判兜底：一键反向重译当前气泡并切换左右归属 */
+    fun retranslateTurnOpposite(turn: ConversationTurn) {
+        val s = _state.value
+        if (s.modelStatus != ModelStatus.Ready) return
+        if (s.translating || s.continuousActive) {
+            _state.update { it.copy(message = "请先停止当前翻译或连续对话再反向重译") }
+            return
+        }
+        val newSide = if (turn.side == SpeakerSide.MINE) SpeakerSide.PARTNER else SpeakerSide.MINE
+        val newSrc = turn.targetLang
+        val newTgt = turn.sourceLang
+        val target = Languages.of(newTgt) ?: return
+
+        retranslateJob?.cancel()
+        retranslateJob = viewModelScope.launch {
+            _state.update { it.copy(translating = true) }
+            try {
+                val prompt = PromptBuilder.build(target.zh, turn.sourceText)
+                val builder = StringBuilder()
+                val outcome = withContext(Dispatchers.Default) {
+                    runCatching {
+                        engine.translate(prompt, MAX_NEW_TOKENS) { delta -> builder.append(delta) }
+                    }
+                }
+                val newOut = builder.toString().trim()
+                if (outcome.isSuccess && newOut.isNotEmpty()) {
+                    _state.update { cur ->
+                        cur.copy(
+                            voiceTurns = cur.voiceTurns.map { item ->
+                                if (item.id == turn.id) {
+                                    item.copy(
+                                        side = newSide,
+                                        sourceLang = newSrc,
+                                        targetLang = newTgt,
+                                        targetText = newOut
+                                    )
+                                } else item
+                            }
+                        )
+                    }
+                }
+            } finally {
+                _state.update { it.copy(translating = false) }
+            }
+        }
+    }
+
+    /** 约束到当前语言对 (mineLang ↔ partnerLang) 的二分类语种判断（结合模型 LID + 文字脚本启发） */
+    private fun classifyPairSpeaker(
+        detectedLang: String,
+        text: String,
+        mineLang: String,
+        partnerLang: String
+    ): SpeakerSide {
+        val d = detectedLang.lowercase().substringBefore('-')
+        val mineBase = mineLang.lowercase().substringBefore('-')
+        val partnerBase = partnerLang.lowercase().substringBefore('-')
+
+        // 1. 强脚本特征：汉字（CJK）直接归属中文侧
+        val cjkCount = text.count { it in '\u4E00'..'\u9FFF' }
+        val cyrCount = text.count { it in '\u0400'..'\u04FF' }
+        val latinCount = text.count { it in 'a'..'z' || it in 'A'..'Z' }
+
+        if (cjkCount >= 1 && cjkCount * 2 >= latinCount) {
+            if (mineBase == "zh" || mineBase == "yue") return SpeakerSide.MINE
+            if (partnerBase == "zh" || partnerBase == "yue") return SpeakerSide.PARTNER
+        }
+        if (cyrCount >= 2) {
+            if (mineBase in setOf("ru", "uz", "uk", "kk", "ky", "bg", "sr", "mn")) return SpeakerSide.MINE
+            if (partnerBase in setOf("ru", "uz", "uk", "kk", "ky", "bg", "sr", "mn")) return SpeakerSide.PARTNER
+        }
+
+        // 2. 模型显式返回的语种标签命中
+        if (d.isNotEmpty()) {
+            if (d == mineBase) return SpeakerSide.MINE
+            if (d == partnerBase) return SpeakerSide.PARTNER
+        }
+
+        // 3. 拉丁字母（英/乌/法/德/西等）与非拉丁语言配对时直接归属拉丁侧
+        if (latinCount >= 2 && cjkCount == 0) {
+            val mineNonLatin = mineBase in setOf("zh", "yue", "ja", "ko", "ar", "ru", "th", "hi")
+            val partnerNonLatin = partnerBase in setOf("zh", "yue", "ja", "ko", "ar", "ru", "th", "hi")
+            if (mineNonLatin && !partnerNonLatin) return SpeakerSide.PARTNER
+            if (partnerNonLatin && !mineNonLatin) return SpeakerSide.MINE
+        }
+
+        return SpeakerSide.MINE
+    }
+
     // ---------------------------------------------------------------- 文本页语音输入
 
     fun toggleListening(localeTag: String) {
@@ -935,7 +1296,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             onResult = { text ->
-                viewModelScope.launch {
+                asrTranscribeJob?.cancel()
+                asrTranscribeJob = viewModelScope.launch {
                     translateVoiceTurn(side, srcLang, tgtLang, text.trim())
                 }
             }
@@ -1104,11 +1466,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ttsSpeakJob?.cancel()
             localTts.stopPlayback()
             ttsSpeakJob = viewModelScope.launch {
-                val focusToken = requestAudioFocus()
+                val duringContinuous = _state.value.continuousActive
+                val focusToken = if (duringContinuous) null else requestAudioFocus()
+                if (duringContinuous) continuousRecorder.mutedForPlayback = true
                 _state.update {
                     it.copy(
                         speaking = true,
-                        voicePhase = if (fromVoice) VoicePhase.SPEAKING else it.voicePhase
+                        voicePhase = if (fromVoice || duringContinuous) VoicePhase.SPEAKING else it.voicePhase
                     )
                 }
                 try {
@@ -1123,11 +1487,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 } finally {
-                    abandonAudioFocus(focusToken)
+                    if (duringContinuous) continuousRecorder.mutedForPlayback = false
+                    if (focusToken != null) abandonAudioFocus(focusToken)
                     _state.update {
                         it.copy(
                             speaking = false,
-                            voicePhase = if (it.voicePhase == VoicePhase.SPEAKING) VoicePhase.IDLE else it.voicePhase
+                            voicePhase = when {
+                                it.voicePhase != VoicePhase.SPEAKING -> it.voicePhase
+                                it.continuousActive -> VoicePhase.LISTENING
+                                else -> VoicePhase.IDLE
+                            }
                         )
                     }
                 }
@@ -1327,7 +1696,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         super.onCleared()
+        continuousRecorder.stop()
+        continuousChannel?.close()
         audioRecorder.cancel()
+        engine.cancel()
         localAsr.release()
         localTts.release()
         abandonAudioFocus()

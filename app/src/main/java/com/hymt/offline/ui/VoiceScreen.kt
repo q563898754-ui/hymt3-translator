@@ -42,8 +42,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -100,9 +103,12 @@ fun VoiceScreen(
     micGranted: Boolean,
     consumePeakRms: () -> Float,
     onVoiceTurn: (SpeakerSide) -> Unit,
+    onToggleContinuous: () -> Unit,
+    onToggleContinuousMute: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onStopSpeaking: () -> Unit,
     onReplayTurn: (ConversationTurn) -> Unit,
+    onRetranslateOpposite: (ConversationTurn) -> Unit,
     onToggleCyrillic: (Long) -> Unit,
     onClearTurns: () -> Unit,
     onCancelAsrDownload: () -> Unit,
@@ -253,6 +259,7 @@ fun VoiceScreen(
                                     onCopy = {
                                         clipboard.setText(AnnotatedString(displayTurnTarget(turn)))
                                     },
+                                    onRetranslateOpposite = { onRetranslateOpposite(turn) },
                                     onToggleCyrillic = { onToggleCyrillic(turn.id) },
                                     onFullscreen = { fullscreenTurn = turn }
                                 )
@@ -273,11 +280,49 @@ fun VoiceScreen(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
 
-            // 底部核心亮点：形态变形双按钮 ↔ 全宽三层流体声波胶囊
+            // 空闲时提供一键开启「无限时长连续对话」2.5D 液态玻璃入口胶囊
+            AnimatedVisibility(visible = !state.continuousActive && state.voicePhase == VoicePhase.IDLE) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                        .tactile25DSurface(
+                            shape = CircleShape,
+                            accentGlow = Mint,
+                            elevation = 8.dp,
+                            topColor = Color(0xC0202630),
+                            bottomColor = Color(0xCC12151C)
+                        )
+                        .clickable(onClick = onToggleContinuous)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.GraphicEq,
+                        contentDescription = null,
+                        tint = Mint,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "开启无限连续对话 · 自动辨语种（不限时）",
+                        color = TextMain,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+
+            // 底部核心亮点：形态变形双按钮 ↔ 全宽三层流体声波胶囊（含无限连续对话模式）
             MorphingVoiceDock(
                 phase = state.voicePhase,
+                continuousActive = state.continuousActive,
+                continuousElapsedSec = state.continuousElapsedSec,
+                continuousPendingCount = state.continuousPendingCount,
+                continuousMuteSpeak = state.continuousMuteSpeak,
                 activeSide = state.activeSpeakerSide,
                 activeAsrName = state.activeAsrUsed?.title,
                 partial = state.partial,
@@ -285,7 +330,9 @@ fun VoiceScreen(
                 mineLabel = mineLabel,
                 partnerLabel = partnerLabel,
                 consumePeakRms = consumePeakRms,
-                onSelectSide = onVoiceTurn
+                onSelectSide = onVoiceTurn,
+                onStopContinuous = onToggleContinuous,
+                onToggleContinuousMute = onToggleContinuousMute
             )
         }
     }
@@ -312,6 +359,10 @@ fun VoiceScreen(
 @Composable
 private fun MorphingVoiceDock(
     phase: VoicePhase,
+    continuousActive: Boolean,
+    continuousElapsedSec: Long,
+    continuousPendingCount: Int,
+    continuousMuteSpeak: Boolean,
     activeSide: SpeakerSide?,
     activeAsrName: String?,
     partial: String,
@@ -319,9 +370,12 @@ private fun MorphingVoiceDock(
     mineLabel: String,
     partnerLabel: String,
     consumePeakRms: () -> Float,
-    onSelectSide: (SpeakerSide) -> Unit
+    onSelectSide: (SpeakerSide) -> Unit,
+    onStopContinuous: () -> Unit,
+    onToggleContinuousMute: () -> Unit
 ) {
-    val isMorphed = phase == VoicePhase.LISTENING ||
+    val isMorphed = continuousActive ||
+        phase == VoicePhase.LISTENING ||
         phase == VoicePhase.TRANSCRIBING ||
         phase == VoicePhase.TRANSLATING
 
@@ -365,13 +419,13 @@ private fun MorphingVoiceDock(
                         accentGlow = activeAccent,
                         elevation = 22.dp
                     )
-                    .clickable(enabled = phase == VoicePhase.LISTENING) {
+                    .clickable(enabled = !continuousActive && phase == VoicePhase.LISTENING) {
                         onSelectSide(activeSide ?: SpeakerSide.MINE)
                     }
             ) {
                 // 全宽三层流体谐波声波
                 FluidVoiceWaveCanvas(
-                    listening = phase == VoicePhase.LISTENING,
+                    listening = continuousActive || phase == VoicePhase.LISTENING,
                     processing = phase == VoicePhase.TRANSCRIBING || phase == VoicePhase.TRANSLATING,
                     accentColor = activeAccent,
                     throttle30Hz = translating,
@@ -399,36 +453,66 @@ private fun MorphingVoiceDock(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        AnimatedContent(
-                            targetState = when (phase) {
+                        val headline = if (continuousActive) {
+                            val mins = continuousElapsedSec / 60L
+                            val secs = continuousElapsedSec % 60L
+                            val timeStr = String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+                            val modeTag = if (continuousMuteSpeak) "纯字幕" else "朗读开"
+                            "连续对话 · $timeStr · $modeTag"
+                        } else {
+                            when (phase) {
                                 VoicePhase.LISTENING -> "正在聆听 · 说完停顿自动识别"
                                 VoicePhase.TRANSCRIBING -> "离线识别中 · ${activeAsrName ?: "本地"}"
                                 VoicePhase.TRANSLATING -> "Hy-MT3 本地流式翻译中…"
                                 else -> ""
-                            },
-                            transitionSpec = {
-                                (slideInVertically { it / 2 } + fadeIn(tween(180))) togetherWith
-                                    (slideOutVertically { -it / 2 } + fadeOut(tween(120)))
-                            },
-                            label = "morphed-status"
-                        ) { headline ->
-                            Text(
-                                text = headline,
-                                color = TextMain,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            }
                         }
-                        if (partial.isNotBlank()) {
+
+                        Text(
+                            text = headline,
+                            color = TextMain,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val subLine = if (continuousActive) {
+                            val q = if (continuousPendingCount > 0) " · 队列 $continuousPendingCount" else ""
+                            (partial.ifBlank { "自动分语种持续监听中…" }) + q
+                        } else {
+                            partial
+                        }
+                        if (subLine.isNotBlank()) {
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                text = partial,
+                                text = subLine,
                                 color = activeAccent,
                                 fontSize = 11.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (continuousActive) {
+                        Spacer(Modifier.width(8.dp))
+                        // 连续模式下快速切换「纯字幕零中断 / 外放朗读」
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .tactile25DSurface(
+                                    shape = CircleShape,
+                                    accentGlow = if (continuousMuteSpeak) null else Mint,
+                                    elevation = 8.dp
+                                )
+                                .clickable(onClick = onToggleContinuousMute),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (continuousMuteSpeak) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                                contentDescription = if (continuousMuteSpeak) "开启朗读" else "切为纯字幕",
+                                tint = if (continuousMuteSpeak) TextDim else Mint,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -440,14 +524,18 @@ private fun MorphingVoiceDock(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(CircleShape)
-                            .background(activeAccent)
+                            .background(if (continuousActive) Danger else activeAccent)
+                            .clickable(enabled = continuousActive || phase == VoicePhase.LISTENING) {
+                                if (continuousActive) onStopContinuous()
+                                else onSelectSide(activeSide ?: SpeakerSide.MINE)
+                            }
                             .semantics {
                                 role = Role.Button
-                                contentDescription = "停止录音"
+                                contentDescription = if (continuousActive) "结束连续对话" else "停止录音"
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        if (phase == VoicePhase.LISTENING) {
+                        if (continuousActive || phase == VoicePhase.LISTENING) {
                             Icon(
                                 Icons.Filled.Stop,
                                 contentDescription = null,
@@ -706,6 +794,7 @@ private fun ConversationBubble(
     turn: ConversationTurn,
     onReplay: () -> Unit,
     onCopy: () -> Unit,
+    onRetranslateOpposite: () -> Unit,
     onToggleCyrillic: () -> Unit,
     onFullscreen: () -> Unit
 ) {
@@ -784,6 +873,16 @@ private fun ConversationBubble(
                     onClick = onReplay
                 )
                 ActionChip(icon = Icons.Filled.ContentCopy, text = "复制", onClick = onCopy)
+                Icon(
+                    Icons.Filled.SwapHoriz,
+                    contentDescription = "反向重译",
+                    tint = TextDim,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onRetranslateOpposite)
+                        .padding(4.dp)
+                )
                 if (hasUzbek) {
                     Text(
                         text = if (turn.showCyrillic) "拉丁" else "西里尔",

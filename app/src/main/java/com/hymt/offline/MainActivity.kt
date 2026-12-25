@@ -123,8 +123,8 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity, shareTick:
         showSettings = false
     }
 
-    // 语音对讲进行期间保持屏幕常亮，防止手机锁屏打断对话
-    val keepScreenOn = state.voicePhase != VoicePhase.IDLE || state.listening || state.speaking
+    // 语音对讲或无限连续对话进行期间保持屏幕常亮，防止锁屏打断
+    val keepScreenOn = state.continuousActive || state.voicePhase != VoicePhase.IDLE || state.listening || state.speaking
     DisposableEffect(keepScreenOn) {
         if (keepScreenOn) {
             activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -144,6 +144,7 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity, shareTick:
 
     var pendingTextMicStart by remember { mutableStateOf(false) }
     var pendingVoiceSide by remember { mutableStateOf<SpeakerSide?>(null) }
+    var pendingContinuousStart by remember { mutableStateOf(false) }
     var showPermDialog by remember { mutableStateOf(false) }
     var micGranted by remember { mutableStateOf(hasMic(context)) }
 
@@ -164,7 +165,10 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity, shareTick:
         micGranted = granted
         if (granted) {
             val side = pendingVoiceSide
-            if (side != null) {
+            if (pendingContinuousStart) {
+                pendingContinuousStart = false
+                vm.toggleContinuousConversation()
+            } else if (side != null) {
                 pendingVoiceSide = null
                 vm.toggleVoiceTurn(side)
             } else if (pendingTextMicStart) {
@@ -175,6 +179,7 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity, shareTick:
         } else {
             pendingTextMicStart = false
             pendingVoiceSide = null
+            pendingContinuousStart = false
             showPermDialog = true
         }
     }
@@ -194,6 +199,15 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity, shareTick:
             vm.toggleVoiceTurn(side)
         } else {
             pendingVoiceSide = side
+            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    val onToggleContinuous: () -> Unit = {
+        if (micGranted) {
+            vm.toggleContinuousConversation()
+        } else {
+            pendingContinuousStart = true
             micLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -393,11 +407,14 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity, shareTick:
                                 micGranted = micGranted,
                                 consumePeakRms = vm::consumeMicPeakRms,
                                 onVoiceTurn = onVoiceTurn,
+                                onToggleContinuous = onToggleContinuous,
+                                onToggleContinuousMute = vm::toggleContinuousMuteSpeak,
                                 onRequestMicPermission = {
                                     micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 },
                                 onStopSpeaking = vm::stopSpeaking,
                                 onReplayTurn = vm::replayTurn,
+                                onRetranslateOpposite = vm::retranslateTurnOpposite,
                                 onToggleCyrillic = vm::toggleTurnCyrillic,
                                 onClearTurns = vm::clearVoiceTurns,
                                 onCancelAsrDownload = vm::cancelAsrDownload,
