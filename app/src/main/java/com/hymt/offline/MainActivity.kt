@@ -16,26 +16,23 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.foundation.background
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,7 +47,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
@@ -60,20 +56,18 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.hymt.offline.data.AsrModelType
 import com.hymt.offline.data.Languages
+import com.hymt.offline.ui.FloatingPillNav
 import com.hymt.offline.ui.HyMtTheme
 import com.hymt.offline.ui.LanguageSheet
-import com.hymt.offline.ui.Mint
 import com.hymt.offline.ui.ModelSetupScreen
-import com.hymt.offline.ui.Panel
-import com.hymt.offline.ui.PanelStroke
 import com.hymt.offline.ui.SettingsScreen
-import com.hymt.offline.ui.TextFaint
 import com.hymt.offline.ui.TranslateScreen
 import com.hymt.offline.ui.VoiceScreen
 
 class MainActivity : ComponentActivity() {
 
     private val vm: AppViewModel by viewModels()
+    private val shareEventTick = mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -81,7 +75,7 @@ class MainActivity : ComponentActivity() {
         handleShareIntent(intent)
         setContent {
             HyMtTheme {
-                RootScreen(vm, this)
+                RootScreen(vm, this, shareEventTick.intValue)
             }
         }
     }
@@ -98,17 +92,31 @@ class MainActivity : ComponentActivity() {
 
     private fun handleShareIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            intent.getStringExtra(Intent.EXTRA_TEXT)?.let { vm.setSharedText(it) }
+            intent.getStringExtra(Intent.EXTRA_TEXT)?.let {
+                vm.setSharedText(it)
+                shareEventTick.intValue += 1
+            }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RootScreen(vm: AppViewModel, activity: ComponentActivity) {
+private fun RootScreen(vm: AppViewModel, activity: ComponentActivity, shareTick: Int) {
     val state by vm.state.collectAsState()
     val context = LocalContext.current
+    // v1.0 默认首页为「对讲」(0)，「文本」在右侧(1)
     var tab by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
+    val imeVisible = WindowInsets.isImeVisible
+
+    // 收到系统分享文本时自动切到「文本」页并关闭设置
+    LaunchedEffect(shareTick) {
+        if (shareTick > 0) {
+            tab = 1
+            showSettings = false
+        }
+    }
 
     // 设置页按系统返回键返回主界面，不直接退出 App
     BackHandler(enabled = showSettings) {
@@ -191,7 +199,7 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity) {
     }
 
     LaunchedEffect(tab) {
-        if (tab == 1 && !hasMic(context)) {
+        if (tab == 0 && !hasMic(context)) {
             pendingTextMicStart = false
             pendingVoiceSide = null
             micLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -354,6 +362,7 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity) {
                     onDeleteAsrModel = vm::deleteAsrModel,
                     onUseHistory = { item ->
                         vm.useHistory(item)
+                        tab = 1
                         showSettings = false
                     },
                     onClearHistory = vm::clearHistory,
@@ -367,25 +376,16 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity) {
 
             else -> {
                 val (mineLang, partnerLang) = vm.voicePairLanguages()
-                Column(Modifier.fillMaxSize()) {
-                    Box(Modifier.weight(1f)) {
-                        if (tab == 0) {
-                            TranslateScreen(
-                                state = state,
-                                onSourceChange = vm::onSourceTextChange,
-                                onTranslate = vm::translate,
-                                onCancel = vm::cancelTranslate,
-                                onSwap = vm::swapLanguages,
-                                onPickSource = { vm.openPicker(PickerTarget.SOURCE) },
-                                onPickTarget = { vm.openPicker(PickerTarget.TARGET) },
-                                onMic = onTextMic,
-                                onSpeak = vm::speakOutput,
-                                onStopSpeak = vm::stopSpeaking,
-                                onToggleAutoSpeak = vm::toggleAutoSpeak,
-                                onClear = vm::clearSource,
-                                onOpenSettings = { showSettings = true }
-                            )
-                        } else {
+                Box(Modifier.fillMaxSize()) {
+                    AnimatedContent(
+                        targetState = tab,
+                        transitionSpec = {
+                            fadeIn(tween(200)) togetherWith fadeOut(tween(150))
+                        },
+                        label = "root-tab-switch",
+                        modifier = Modifier.fillMaxSize()
+                    ) { currentTab ->
+                        if (currentTab == 0) {
                             VoiceScreen(
                                 state = state,
                                 mineLangCode = mineLang,
@@ -407,9 +407,36 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity) {
                                 onPickTarget = { vm.openPicker(PickerTarget.TARGET) },
                                 onOpenSettings = { showSettings = true }
                             )
+                        } else {
+                            TranslateScreen(
+                                state = state,
+                                onSourceChange = vm::onSourceTextChange,
+                                onTranslate = vm::translate,
+                                onCancel = vm::cancelTranslate,
+                                onSwap = vm::swapLanguages,
+                                onPickSource = { vm.openPicker(PickerTarget.SOURCE) },
+                                onPickTarget = { vm.openPicker(PickerTarget.TARGET) },
+                                onMic = onTextMic,
+                                onSpeak = vm::speakOutput,
+                                onStopSpeak = vm::stopSpeaking,
+                                onToggleAutoSpeak = vm::toggleAutoSpeak,
+                                onClear = vm::clearSource,
+                                onOpenSettings = { showSettings = true }
+                            )
                         }
                     }
-                    BottomBar(tab) { tab = it }
+
+                    // 悬浮灵动胶囊导航（输入法弹出时自动隐去，不遮挡编辑区）
+                    if (!imeVisible) {
+                        FloatingPillNav(
+                            selectedTab = tab,
+                            onSelectTab = { tab = it },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(bottom = 12.dp)
+                        )
+                    }
                 }
             }
         }
@@ -424,63 +451,6 @@ private fun RootScreen(vm: AppViewModel, activity: ComponentActivity) {
                 onDismiss = vm::closePicker
             )
         }
-    }
-}
-
-@Composable
-private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(Panel)
-    ) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(PanelStroke)
-        )
-        // 先应用 navigationBarsPadding 再设固定高度，避免三键导航手机上标签被压扁
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .height(60.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            BottomTab("文本", Icons.Filled.Translate, selected == 0) { onSelect(0) }
-            BottomTab("对讲", Icons.Filled.Mic, selected == 1) { onSelect(1) }
-        }
-    }
-}
-
-@Composable
-private fun RowScope.BottomTab(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    Column(
-        Modifier
-            .weight(1f)
-            .fillMaxHeight()
-            .clickable(onClick = onClick),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Icon(
-            icon,
-            contentDescription = label,
-            tint = if (selected) Mint else TextFaint,
-            modifier = Modifier.size(21.dp)
-        )
-        Spacer(Modifier.height(3.dp))
-        Text(
-            text = label,
-            color = if (selected) Mint else TextFaint,
-            fontSize = 11.sp
-        )
     }
 }
 

@@ -1,7 +1,19 @@
 package com.hymt.offline.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -27,7 +40,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
@@ -44,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -71,10 +84,11 @@ import com.hymt.offline.data.Languages
 import com.hymt.offline.speech.UzbekTransliterator
 
 /**
- * 面对面双人对讲页：
- * - 底部双大按钮（己方 / 对方），按语种自动路由 SenseVoice / Whisper，无需手动切换模型或对调语言；
- * - 中部对话气泡时间线，支持重播、复制、乌兹别克语拉丁/西里尔一键切换、点击弹出全屏大字卡片；
- * - Konva 启发的两层零重组 60fps 实时声波，LLM 推理期间自动降 30Hz，静音后自动休眠。
+ * v1.0 沉浸式面对面双人对讲舞台：
+ * - 顶部单行融合语言灵动岛（释放大面积屏幕）
+ * - 动态环境极光背景（随说话方与状态呼吸变色）
+ * - 无边框通透对话气泡流（己方翡翠右对齐 / 对方极光蓝左对齐）
+ * - 底部「形态变形交互底座」：空闲为双有机胶囊，说话/识别时液态展开为全宽三层流体声波胶囊！
  */
 @Composable
 fun VoiceScreen(
@@ -101,114 +115,91 @@ fun VoiceScreen(
 
     val mineLabel = Languages.displayName(mineLangCode)
     val partnerLabel = Languages.displayName(partnerLangCode)
-    val activeAccent = if (state.activeSpeakerSide == SpeakerSide.PARTNER) Sky else Mint
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(Bg, BgGlow, Bg)))
-            .statusBarsPadding()
-            .padding(horizontal = 14.dp, vertical = 10.dp)
-    ) {
-        AppHeader(state, onOpenSettings)
-        Spacer(Modifier.height(10.dp))
-        LanguageSelectorRow(state, onSwap, onPickSource, onPickTarget)
+    val stageAccent = when {
+        state.voicePhase == VoicePhase.TRANSCRIBING -> Amber
+        state.activeSpeakerSide == SpeakerSide.PARTNER -> Sky
+        else -> Mint
+    }
+    val auroraIntensity = when (state.voicePhase) {
+        VoicePhase.LISTENING -> 0.24f
+        VoicePhase.TRANSCRIBING, VoicePhase.TRANSLATING -> 0.20f
+        VoicePhase.SPEAKING -> 0.16f
+        VoicePhase.IDLE -> 0.10f
+    }
 
-        // 内联模型下载进度条（不强行把用户跳到设置页）
-        InlineDownloadBanner(
-            state = state,
-            onCancelAsr = onCancelAsrDownload,
-            onCancelTts = onCancelTtsDownload
+    Box(Modifier.fillMaxSize()) {
+        // Konva Layer 0 启发：随状态呼吸变色的环境极光层
+        AmbientAuroraBackdrop(
+            accentColor = stageAccent,
+            intensity = auroraIntensity,
+            modifier = Modifier.fillMaxSize()
         )
 
-        if (!micGranted) {
-            Spacer(Modifier.height(8.dp))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(ChipShape)
-                    .background(Amber.copy(alpha = 0.12f))
-                    .border(1.dp, Amber.copy(alpha = 0.35f), ChipShape)
-                    .clickable(onClick = onRequestMicPermission)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "麦克风尚未授权 · 点此授权即可离线对讲",
-                    color = Amber,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        } else if (state.useLocalAsr && state.installedAsrModels.isEmpty() && state.asrDownload == null) {
-            Spacer(Modifier.height(8.dp))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(ChipShape)
-                    .background(Amber.copy(alpha = 0.12f))
-                    .border(1.dp, Amber.copy(alpha = 0.35f), ChipShape)
-                    .clickable(onClick = onOpenSettings)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "尚未下载本地离线语音模型 · 点此前往下载",
-                    color = Amber,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // 中部：对话气泡时间线 + 实时流式翻译预览
-        Box(
+        Column(
             Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .clip(PanelShape)
-                .background(WellSunk)
-                .border(1.dp, PanelStroke, PanelShape)
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(top = 10.dp, bottom = 84.dp) // 为底部 2.5D 悬浮灵动胶囊导航留足投影呼吸空间
         ) {
-            if (state.voiceTurns.isEmpty() && state.voiceLiveOutput.isBlank() && state.partial.isBlank()) {
-                Column(
-                    Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Text(
-                        text = "面对面双人离线对讲",
-                        color = TextMain,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Medium
+            UnifiedTopIsland(
+                state = state,
+                onSwap = onSwap,
+                onPickSource = onPickSource,
+                onPickTarget = onPickTarget,
+                onOpenSettings = onOpenSettings
+            )
+
+            InlineDownloadBanner(
+                state = state,
+                onCancelAsr = onCancelAsrDownload,
+                onCancelTts = onCancelTtsDownload
+            )
+
+            if (!micGranted) {
+                Spacer(Modifier.height(10.dp))
+                NoticeBanner(
+                    text = "麦克风未授权 · 点此开启离线对讲",
+                    color = Amber,
+                    onClick = onRequestMicPermission
+                )
+            } else if (state.useLocalAsr && state.installedAsrModels.isEmpty() && state.asrDownload == null) {
+                Spacer(Modifier.height(10.dp))
+                NoticeBanner(
+                    text = "尚未下载本地离线语音模型 · 点此一键下载",
+                    color = Amber,
+                    onClick = onOpenSettings
+                )
+            }
+
+            // 中部：通透无边框对话舞台
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                if (state.voiceTurns.isEmpty() && state.voiceLiveOutput.isBlank() && state.partial.isBlank()) {
+                    EmptyVoiceStage(
+                        mineLabel = mineLabel,
+                        partnerLabel = partnerLabel,
+                        dualModelReady = state.installedAsrModels.size >= 2,
+                        activeModelName = state.installedAsrModels.firstOrNull()?.title
                     )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "点下方「说$mineLabel」或「说$partnerLabel」，\nApp 自动匹配最优本地识别模型与离线朗读，无需手动切换。",
-                        color = TextDim,
-                        fontSize = 13.sp,
-                        lineHeight = 20.sp,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (state.voiceTurns.isNotEmpty()) {
-                        item(key = "toolbar") {
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        item(key = "stage-bar") {
                             Row(
                                 Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "对话记录（点击气泡放大展示）",
+                                    text = "点击任意气泡可全屏放大给对方看",
                                     color = TextFaint,
                                     fontSize = 11.sp
                                 )
@@ -223,116 +214,59 @@ fun VoiceScreen(
                                     )
                                     Spacer(Modifier.width(6.dp))
                                 }
-                                Text(
-                                    text = "清空",
-                                    color = TextFaint,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier
-                                        .clip(ChipShape)
-                                        .clickable(onClick = onClearTurns)
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                if (state.voiceTurns.isNotEmpty()) {
+                                    Text(
+                                        text = "清空",
+                                        color = TextFaint,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .clickable(onClick = onClearTurns)
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (state.voicePhase != VoicePhase.IDLE && (state.partial.isNotBlank() || state.voiceLiveOutput.isNotBlank())) {
+                            item(key = "live-turn") {
+                                LiveStreamingBubble(
+                                    phase = state.voicePhase,
+                                    accentColor = stageAccent,
+                                    partial = state.partial,
+                                    liveOutput = state.voiceLiveOutput
                                 )
                             }
                         }
-                    }
 
-                    // 实时处理中的临时气泡
-                    if (state.voicePhase != VoicePhase.IDLE && (state.partial.isNotBlank() || state.voiceLiveOutput.isNotBlank())) {
-                        item(key = "live-turn") {
-                            LiveTurnCard(
-                                phase = state.voicePhase,
-                                accentColor = activeAccent,
-                                partial = state.partial,
-                                liveOutput = state.voiceLiveOutput
+                        items(state.voiceTurns, key = { it.id }) { turn ->
+                            ConversationBubble(
+                                turn = turn,
+                                onReplay = { onReplayTurn(turn) },
+                                onCopy = {
+                                    clipboard.setText(AnnotatedString(displayTurnTarget(turn)))
+                                },
+                                onToggleCyrillic = { onToggleCyrillic(turn.id) },
+                                onFullscreen = { fullscreenTurn = turn }
                             )
                         }
                     }
-
-                    items(state.voiceTurns, key = { it.id }) { turn ->
-                        ConversationTurnCard(
-                            turn = turn,
-                            onReplay = { onReplayTurn(turn) },
-                            onCopy = {
-                                val textToCopy = displayTurnTarget(turn)
-                                clipboard.setText(AnnotatedString(textToCopy))
-                            },
-                            onToggleCyrillic = { onToggleCyrillic(turn.id) },
-                            onFullscreen = { fullscreenTurn = turn }
-                        )
-                    }
                 }
             }
-        }
 
-        Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(10.dp))
 
-        // 实时 60fps 两层声波条（静音时自动休眠 0% 耗电）
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(44.dp)
-                .clip(WellShape)
-                .background(Panel)
-                .border(1.dp, PanelStroke, WellShape),
-            contentAlignment = Alignment.Center
-        ) {
-            VoiceWaveformVisualizer(
-                active = state.voicePhase == VoicePhase.LISTENING,
-                accentColor = activeAccent,
-                throttle30Hz = state.translating,
+            // 底部核心亮点：形态变形双按钮 ↔ 全宽三层流体声波胶囊
+            MorphingVoiceDock(
+                phase = state.voicePhase,
+                activeSide = state.activeSpeakerSide,
+                activeAsrName = state.activeAsrUsed?.title,
+                partial = state.partial,
+                translating = state.translating,
+                mineLabel = mineLabel,
+                partnerLabel = partnerLabel,
                 consumePeakRms = consumePeakRms,
-                modifier = Modifier.fillMaxSize()
-            )
-            val statusCaption = when (state.voicePhase) {
-                VoicePhase.LISTENING -> state.partial.ifBlank { "正在聆听，说完停顿自动识别…" }
-                VoicePhase.TRANSCRIBING -> "离线识别中（${state.activeAsrUsed?.title ?: "本地"}）…"
-                VoicePhase.TRANSLATING -> "Hy-MT3 本地翻译中…"
-                VoicePhase.SPEAKING -> "正在离线朗读…"
-                VoicePhase.IDLE -> {
-                    val autoHint = if (state.installedAsrModels.size >= 2) {
-                        "智能双模就绪 · 自动按语种切换"
-                    } else {
-                        state.installedAsrModels.firstOrNull()?.title?.let { "本地离线 · $it" }
-                            ?: "点下方按钮开始离线对讲"
-                    }
-                    autoHint
-                }
-            }
-            Text(
-                text = statusCaption,
-                color = if (state.voicePhase == VoicePhase.IDLE) TextDim else TextMain,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 12.dp)
-            )
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // 底部面对面双大按钮底座
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            DualMicButton(
-                title = "说$mineLabel",
-                subtitle = "译为 $partnerLabel",
-                accentColor = Mint,
-                isListeningThis = state.voicePhase == VoicePhase.LISTENING && state.activeSpeakerSide == SpeakerSide.MINE,
-                busy = state.voicePhase == VoicePhase.TRANSCRIBING || state.voicePhase == VoicePhase.TRANSLATING,
-                modifier = Modifier.weight(1f),
-                onClick = { onVoiceTurn(SpeakerSide.MINE) }
-            )
-            DualMicButton(
-                title = "说$partnerLabel",
-                subtitle = "译为 $mineLabel",
-                accentColor = Sky,
-                isListeningThis = state.voicePhase == VoicePhase.LISTENING && state.activeSpeakerSide == SpeakerSide.PARTNER,
-                busy = state.voicePhase == VoicePhase.TRANSCRIBING || state.voicePhase == VoicePhase.TRANSLATING,
-                modifier = Modifier.weight(1f),
-                onClick = { onVoiceTurn(SpeakerSide.PARTNER) }
+                onSelectSide = onVoiceTurn
             )
         }
     }
@@ -351,13 +285,191 @@ fun VoiceScreen(
     }
 }
 
+/**
+ * 形态变形交互底座（Motion MorphSpring + Konva/Anime 三层流体声波）：
+ * - 空闲/朗读态：左右两颗高辨识度有机渐变胶囊（己方翡翠 / 对方极光蓝）；
+ * - 聆听/识别/翻译态：液态形变为单颗全宽发光流体声波胶囊，内部实时驱动三层谐波声波！
+ */
 @Composable
-private fun DualMicButton(
+private fun MorphingVoiceDock(
+    phase: VoicePhase,
+    activeSide: SpeakerSide?,
+    activeAsrName: String?,
+    partial: String,
+    translating: Boolean,
+    mineLabel: String,
+    partnerLabel: String,
+    consumePeakRms: () -> Float,
+    onSelectSide: (SpeakerSide) -> Unit
+) {
+    val isMorphed = phase == VoicePhase.LISTENING ||
+        phase == VoicePhase.TRANSCRIBING ||
+        phase == VoicePhase.TRANSLATING
+
+    val activeAccent by animateColorAsState(
+        targetValue = when {
+            phase == VoicePhase.TRANSCRIBING -> Amber
+            activeSide == SpeakerSide.PARTNER -> Sky
+            else -> Mint
+        },
+        animationSpec = tween(260),
+        label = "dock-accent"
+    )
+
+    val dockHeight by animateDpAsState(
+        targetValue = if (isMorphed) 84.dp else 72.dp,
+        animationSpec = ZrcMotionTokens.MorphSpring,
+        label = "dock-height"
+    )
+
+    AnimatedContent(
+        targetState = isMorphed,
+        transitionSpec = {
+            (fadeIn(tween(180)) + scaleIn(initialScale = 0.94f, animationSpec = ZrcMotionTokens.MorphSpring))
+                .togetherWith(
+                    fadeOut(tween(140)) + scaleOut(targetScale = 0.96f, animationSpec = tween(140))
+                )
+                .using(SizeTransform(clip = false))
+        },
+        label = "voice-dock-morph",
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(dockHeight)
+    ) { morphed ->
+        if (morphed) {
+            val pillShape = RoundedCornerShape(42.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .tactile25DSurface(
+                        shape = pillShape,
+                        accentGlow = activeAccent,
+                        elevation = 22.dp
+                    )
+                    .clickable(enabled = phase == VoicePhase.LISTENING) {
+                        onSelectSide(activeSide ?: SpeakerSide.MINE)
+                    }
+            ) {
+                // 全宽三层流体谐波声波
+                FluidVoiceWaveCanvas(
+                    listening = phase == VoicePhase.LISTENING,
+                    processing = phase == VoicePhase.TRANSCRIBING || phase == VoicePhase.TRANSLATING,
+                    accentColor = activeAccent,
+                    throttle30Hz = translating,
+                    consumePeakRms = consumePeakRms,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // 左侧可读性暗色渐变遮罩：确保高音量声波不遮挡状态文案
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.horizontalGradient(
+                                0.0f to Color(0xD615171E),
+                                0.55f to Color(0x7315171E),
+                                1.0f to Color.Transparent
+                            )
+                        )
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        AnimatedContent(
+                            targetState = when (phase) {
+                                VoicePhase.LISTENING -> "正在聆听 · 说完停顿自动识别"
+                                VoicePhase.TRANSCRIBING -> "离线识别中 · ${activeAsrName ?: "本地"}"
+                                VoicePhase.TRANSLATING -> "Hy-MT3 本地流式翻译中…"
+                                else -> ""
+                            },
+                            transitionSpec = {
+                                (slideInVertically { it / 2 } + fadeIn(tween(180))) togetherWith
+                                    (slideOutVertically { -it / 2 } + fadeOut(tween(120)))
+                            },
+                            label = "morphed-status"
+                        ) { headline ->
+                            Text(
+                                text = headline,
+                                color = TextMain,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (partial.isNotBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = partial,
+                                color = activeAccent,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.width(10.dp))
+
+                    // 右侧圆形结束/状态徽章
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(activeAccent)
+                            .semantics {
+                                role = Role.Button
+                                contentDescription = "停止录音"
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (phase == VoicePhase.LISTENING) {
+                            Icon(
+                                Icons.Filled.Stop,
+                                contentDescription = null,
+                                tint = Color(0xFF041C15),
+                                modifier = Modifier.size(24.dp)
+                            )
+                        } else {
+                            BusyDots(color = Color(0xFF041C15))
+                        }
+                    }
+                }
+            }
+        } else {
+            Row(
+                Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OrganicSpeakerPill(
+                    title = "说$mineLabel",
+                    subtitle = "→ $partnerLabel",
+                    accentColor = Mint,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onSelectSide(SpeakerSide.MINE) }
+                )
+                OrganicSpeakerPill(
+                    title = "说$partnerLabel",
+                    subtitle = "→ $mineLabel",
+                    accentColor = Sky,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onSelectSide(SpeakerSide.PARTNER) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OrganicSpeakerPill(
     title: String,
     subtitle: String,
     accentColor: Color,
-    isListeningThis: Boolean,
-    busy: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -366,94 +478,96 @@ private fun DualMicButton(
     var pressed by remember { mutableStateOf(false) }
 
     val scale by animateFloatAsState(
-        targetValue = when {
-            pressed -> 0.96f
-            isListeningThis -> 1.02f
-            else -> 1f
-        },
+        targetValue = if (pressed) 0.95f else 1f,
         animationSpec = ZrcMotionTokens.ButtonPressSpring,
-        label = "dual-mic-scale"
+        label = "pill-press-scale"
+    )
+    val pressOffsetY by animateDpAsState(
+        targetValue = if (pressed) 2.5.dp else 0.dp,
+        animationSpec = ZrcMotionTokens.ButtonPressSpring,
+        label = "pill-press-depth"
+    )
+    val pressElevation by animateDpAsState(
+        targetValue = if (pressed) 4.dp else 16.dp,
+        animationSpec = ZrcMotionTokens.ButtonPressSpring,
+        label = "pill-press-elev"
+    )
+    val cornerRadius by animateDpAsState(
+        targetValue = if (pressed) 24.dp else 36.dp,
+        animationSpec = ZrcMotionTokens.ButtonPressSpring,
+        label = "pill-press-corner"
     )
 
-    val shape = RoundedCornerShape(20.dp)
-    val bgColor = when {
-        isListeningThis -> accentColor
-        else -> Panel
-    }
-    val borderColor = when {
-        isListeningThis -> accentColor
-        else -> accentColor.copy(alpha = 0.45f)
-    }
-    val contentTint = if (isListeningThis) Color(0xFF041C15) else TextMain
-    val subTint = if (isListeningThis) Color(0xCC041C15) else TextDim
-
+    val shape = RoundedCornerShape(cornerRadius)
     Box(
         modifier = modifier
-            .height(74.dp)
+            .fillMaxSize()
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
+                translationY = pressOffsetY.toPx()
             }
-            .clip(shape)
-            .background(bgColor)
-            .border(1.5.dp, borderColor, shape)
+            .tactile25DSurface(
+                shape = shape,
+                accentGlow = accentColor,
+                elevation = pressElevation
+            )
             .semantics {
                 role = Role.Button
-                contentDescription = if (isListeningThis) "停止$title" else title
+                contentDescription = title
             }
-            .pointerInput(busy) {
-                if (busy) return@pointerInput
+            .pointerInput(Unit) {
                 detectTapGestures(
                     onPress = {
                         pressed = true
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         try {
                             val released = tryAwaitRelease()
-                            // 仅在正常抬起时触发，系统 Cancel 不误提交
-                            if (released) {
-                                latestOnClick()
-                            }
+                            if (released) latestOnClick()
                         } finally {
                             pressed = false
                         }
                     }
                 )
             }
-            .padding(horizontal = 14.dp),
+            .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
                 Modifier
-                    .size(38.dp)
+                    .size(34.dp)
+                    .shadow(6.dp, CircleShape, ambientColor = accentColor, spotColor = accentColor)
                     .clip(CircleShape)
                     .background(
-                        if (isListeningThis) Color(0x26000000) else accentColor.copy(alpha = 0.16f)
+                        Brush.verticalGradient(
+                            listOf(accentColor, accentColor.copy(alpha = 0.78f))
+                        )
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = if (isListeningThis) Icons.Filled.Stop else Icons.Filled.Mic,
+                    Icons.Filled.Mic,
                     contentDescription = null,
-                    tint = if (isListeningThis) Color(0xFF041C15) else accentColor,
-                    modifier = Modifier.size(22.dp)
+                    tint = Color(0xFF041C15),
+                    modifier = Modifier.size(19.dp)
                 )
             }
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = if (isListeningThis) "点击结束" else title,
-                    color = contentTint,
-                    fontSize = 15.sp,
+                    text = title,
+                    color = TextMain,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.height(2.dp))
                 Text(
-                    text = if (isListeningThis) "停顿自动识别" else subtitle,
-                    color = subTint,
+                    text = subtitle,
+                    color = accentColor,
                     fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -463,7 +577,65 @@ private fun DualMicButton(
 }
 
 @Composable
-private fun LiveTurnCard(
+private fun EmptyVoiceStage(
+    mineLabel: String,
+    partnerLabel: String,
+    dualModelReady: Boolean,
+    activeModelName: String?
+) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        StatusPill(
+            text = when {
+                dualModelReady -> "双引擎自动调度 · 100% 离线"
+                activeModelName != null -> "本地离线 · $activeModelName"
+                else -> "全离线双人对讲"
+            },
+            color = Mint
+        )
+        Spacer(Modifier.height(18.dp))
+        Text(
+            text = "$mineLabel  ↔  $partnerLabel",
+            color = TextMain,
+            fontSize = 26.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = "按下下方对应按钮直接说话，\n无需切换模型或对调方向，说完自动翻译并朗读。",
+            color = TextDim,
+            fontSize = 13.sp,
+            lineHeight = 21.sp,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun NoticeBanner(text: String, color: Color, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(CircleShape)
+            .background(color.copy(alpha = 0.14f))
+            .border(1.dp, color.copy(alpha = 0.35f), CircleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Text(text = text, color = color, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun LiveStreamingBubble(
     phase: VoicePhase,
     accentColor: Color,
     partial: String,
@@ -472,17 +644,17 @@ private fun LiveTurnCard(
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(Panel)
-            .border(1.dp, accentColor.copy(alpha = 0.40f), RoundedCornerShape(16.dp))
-            .padding(12.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .background(Panel.copy(alpha = 0.90f))
+            .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(22.dp))
+            .padding(14.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             StatusPill(
                 text = when (phase) {
                     VoicePhase.LISTENING -> "聆听中"
                     VoicePhase.TRANSCRIBING -> "离线识别中"
-                    VoicePhase.TRANSLATING -> "正在翻译"
+                    VoicePhase.TRANSLATING -> "正在流式翻译"
                     VoicePhase.SPEAKING -> "正在朗读"
                     VoicePhase.IDLE -> ""
                 },
@@ -502,8 +674,8 @@ private fun LiveTurnCard(
             Text(
                 text = "$liveOutput▍",
                 color = TextMain,
-                fontSize = 16.sp,
-                lineHeight = 24.sp,
+                fontSize = 18.sp,
+                lineHeight = 26.sp,
                 fontWeight = FontWeight.Medium
             )
         }
@@ -511,14 +683,15 @@ private fun LiveTurnCard(
 }
 
 @Composable
-private fun ConversationTurnCard(
+private fun ConversationBubble(
     turn: ConversationTurn,
     onReplay: () -> Unit,
     onCopy: () -> Unit,
     onToggleCyrillic: () -> Unit,
     onFullscreen: () -> Unit
 ) {
-    val accent = if (turn.side == SpeakerSide.MINE) Mint else Sky
+    val isMine = turn.side == SpeakerSide.MINE
+    val accent = if (isMine) Mint else Sky
     val hasUzbek = turn.sourceLang == "uz" || turn.targetLang == "uz"
     val shownSource = if (turn.sourceLang == "uz" && turn.showCyrillic) {
         UzbekTransliterator.toCyrillic(turn.sourceText)
@@ -527,77 +700,92 @@ private fun ConversationTurnCard(
     }
     val shownTarget = displayTurnTarget(turn)
 
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(Panel)
-            .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
-            .clickable(onClick = onFullscreen)
-            .padding(12.dp)
+    val bubbleShape = RoundedCornerShape(
+        topStart = 22.dp,
+        topEnd = 22.dp,
+        bottomStart = if (isMine) 22.dp else 6.dp,
+        bottomEnd = if (isMine) 6.dp else 22.dp
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(accent)
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "${Languages.displayName(turn.sourceLang)} → ${Languages.displayName(turn.targetLang)}",
-                color = accent,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Spacer(Modifier.weight(1f))
-            if (turn.stats != null) {
-                Text(text = turn.stats, color = TextFaint, fontSize = 10.sp)
-            }
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(text = shownSource, color = TextDim, fontSize = 13.sp, lineHeight = 19.sp)
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = shownTarget,
-            color = TextMain,
-            fontSize = 17.sp,
-            lineHeight = 25.sp,
-            fontWeight = FontWeight.Medium
-        )
-        Spacer(Modifier.height(10.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Column(
+            Modifier
+                .widthIn(max = 330.dp)
+                .fillMaxWidth(0.92f)
+                .tactile25DSurface(
+                    shape = bubbleShape,
+                    accentGlow = accent,
+                    elevation = 12.dp
+                )
+                .clickable(onClick = onFullscreen)
+                .padding(14.dp)
         ) {
-            ActionChip(
-                icon = Icons.Filled.VolumeUp,
-                text = "朗读",
-                accent = true,
-                accentColor = accent,
-                onClick = onReplay
-            )
-            ActionChip(icon = Icons.Filled.ContentCopy, text = "复制", onClick = onCopy)
-            if (hasUzbek) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(accent)
+                )
+                Spacer(Modifier.width(6.dp))
                 Text(
-                    text = if (turn.showCyrillic) "切拉丁" else "切西里尔",
+                    text = "${Languages.displayName(turn.sourceLang)} → ${Languages.displayName(turn.targetLang)}",
                     color = accent,
                     fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .clip(ChipShape)
-                        .background(accent.copy(alpha = 0.12f))
-                        .clickable(onClick = onToggleCyrillic)
-                        .padding(horizontal = 9.dp, vertical = 6.dp)
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.weight(1f))
+                if (turn.stats != null) {
+                    Text(text = turn.stats, color = TextFaint, fontSize = 10.sp)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(text = shownSource, color = TextDim, fontSize = 13.sp, lineHeight = 19.sp)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = shownTarget,
+                color = TextMain,
+                fontSize = 18.sp,
+                lineHeight = 26.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ActionChip(
+                    icon = Icons.Filled.VolumeUp,
+                    text = "朗读",
+                    accent = true,
+                    accentColor = accent,
+                    onClick = onReplay
+                )
+                ActionChip(icon = Icons.Filled.ContentCopy, text = "复制", onClick = onCopy)
+                if (hasUzbek) {
+                    Text(
+                        text = if (turn.showCyrillic) "拉丁" else "西里尔",
+                        color = accent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(accent.copy(alpha = 0.14f))
+                            .clickable(onClick = onToggleCyrillic)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Icon(
+                    Icons.Filled.Fullscreen,
+                    contentDescription = "全屏展示",
+                    tint = TextFaint,
+                    modifier = Modifier.size(18.dp)
                 )
             }
-            Spacer(Modifier.weight(1f))
-            Icon(
-                Icons.Filled.Fullscreen,
-                contentDescription = "全屏展示",
-                tint = TextFaint,
-                modifier = Modifier.size(18.dp)
-            )
         }
     }
 }
@@ -615,10 +803,10 @@ private fun InlineDownloadBanner(
         Column(
             Modifier
                 .fillMaxWidth()
-                .padding(top = 8.dp)
-                .clip(ChipShape)
-                .background(Panel)
-                .border(1.dp, Mint.copy(alpha = 0.35f), ChipShape)
+                .padding(top = 10.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Panel.copy(alpha = 0.94f))
+                .border(1.dp, Mint.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
             val title = asr?.let { "正在下载语音识别：${it.type.title}" }
@@ -639,7 +827,7 @@ private fun InlineDownloadBanner(
                     color = Danger,
                     fontSize = 11.sp,
                     modifier = Modifier
-                        .clip(ChipShape)
+                        .clip(CircleShape)
                         .clickable { if (asr != null) onCancelAsr() else onCancelTts() }
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 )
@@ -676,74 +864,80 @@ private fun FullscreenTurnDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Column(
-            Modifier
-                .fillMaxSize()
-                .background(Bg)
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(24.dp),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusPill(
-                    text = Languages.displayName(turn.targetLang),
-                    color = accent
-                )
-                Spacer(Modifier.weight(1f))
-                Box(
-                    Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(Panel)
-                        .border(1.dp, BorderInteractive, CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Filled.Close, contentDescription = "关闭", tint = TextMain)
-                }
-            }
-
+        Box(Modifier.fillMaxSize()) {
+            AmbientAuroraBackdrop(
+                accentColor = accent,
+                intensity = 0.18f,
+                modifier = Modifier.fillMaxSize()
+            )
             Column(
                 Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                verticalArrangement = Arrangement.Center
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = displayTurnTarget(turn),
-                    color = TextMain,
-                    fontSize = 32.sp,
-                    lineHeight = 44.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.height(20.dp))
-                Text(
-                    text = shownSource,
-                    color = TextDim,
-                    fontSize = 16.sp,
-                    lineHeight = 24.sp
-                )
-            }
-
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                ActionChip(
-                    icon = Icons.Filled.VolumeUp,
-                    text = "大声朗读",
-                    accent = true,
-                    accentColor = accent,
-                    onClick = onReplay
-                )
-                if (hasUzbek) {
-                    ActionChip(
-                        icon = Icons.Filled.Fullscreen,
-                        text = if (turn.showCyrillic) "切换拉丁字母" else "切换西里尔字母",
-                        onClick = onToggleCyrillic
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    StatusPill(
+                        text = Languages.displayName(turn.targetLang),
+                        color = accent
                     )
+                    Spacer(Modifier.weight(1f))
+                    Box(
+                        Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(Panel)
+                            .border(1.dp, BorderInteractive, CircleShape)
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Filled.Close, contentDescription = "关闭", tint = TextMain)
+                    }
+                }
+
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = displayTurnTarget(turn),
+                        color = TextMain,
+                        fontSize = 34.sp,
+                        lineHeight = 46.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(Modifier.height(20.dp))
+                    Text(
+                        text = shownSource,
+                        color = TextDim,
+                        fontSize = 16.sp,
+                        lineHeight = 24.sp
+                    )
+                }
+
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ActionChip(
+                        icon = Icons.Filled.VolumeUp,
+                        text = "大声朗读",
+                        accent = true,
+                        accentColor = accent,
+                        onClick = onReplay
+                    )
+                    if (hasUzbek) {
+                        ActionChip(
+                            icon = Icons.Filled.Fullscreen,
+                            text = if (turn.showCyrillic) "切换拉丁字母" else "切换西里尔字母",
+                            onClick = onToggleCyrillic
+                        )
+                    }
                 }
             }
         }

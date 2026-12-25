@@ -1,21 +1,35 @@
 package com.hymt.offline.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,19 +37,27 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,9 +67,95 @@ import com.hymt.offline.UiState
 import com.hymt.offline.VoicePhase
 import com.hymt.offline.data.Languages
 
-val PanelShape = RoundedCornerShape(20.dp)
-val WellShape = RoundedCornerShape(14.dp)
-val ChipShape = RoundedCornerShape(12.dp)
+val PanelShape = RoundedCornerShape(22.dp)
+val WellShape = RoundedCornerShape(16.dp)
+val ChipShape = RoundedCornerShape(14.dp)
+
+/**
+ * 苹果 Liquid Glass 2.5D 液态玻璃材质修饰器：
+ * - 半透明烟熏玻璃体（透出背后环境极光色彩）
+ * - 顶部液态弯曲高光反光层（`drawWithContent` 纯 GPU 着色，零离屏 FBO，全安卓版本可用）
+ * - 对角菲涅尔折射双端高光描边（左上主高光 + 右下二次焦散反光）
+ * - 底部接触投影，营造 2.5D 悬浮立体质感
+ */
+fun Modifier.tactile25DSurface(
+    shape: androidx.compose.ui.graphics.Shape,
+    accentGlow: Color? = null,
+    elevation: androidx.compose.ui.unit.Dp = 14.dp,
+    topColor: Color = Color(0xB8262A36),
+    bottomColor: Color = Color(0xC411141B)
+): Modifier = this
+    .shadow(
+        elevation = elevation,
+        shape = shape,
+        ambientColor = (accentGlow ?: Color.Black).copy(alpha = if (accentGlow != null) 0.38f else 0.72f),
+        spotColor = (accentGlow ?: Color.Black).copy(alpha = if (accentGlow != null) 0.42f else 0.78f)
+    )
+    .clip(shape)
+    .background(
+        Brush.verticalGradient(
+            colors = if (accentGlow != null) {
+                listOf(
+                    topColor,
+                    bottomColor,
+                    accentGlow.copy(alpha = 0.20f)
+                )
+            } else {
+                listOf(topColor, bottomColor)
+            }
+        )
+    )
+    .drawWithContent {
+        drawContent()
+        // 顶部 38% 液态玻璃曲面高光反光层
+        val sheenHeight = (size.height * 0.42f).coerceAtLeast(1f)
+        drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.16f),
+                    Color.White.copy(alpha = 0.03f),
+                    Color.Transparent
+                ),
+                startY = 0f,
+                endY = sheenHeight
+            )
+        )
+    }
+    .border(
+        width = 1.25.dp,
+        brush = Brush.linearGradient(
+            colors = listOf(
+                (accentGlow ?: Color.White).copy(alpha = if (accentGlow != null) 0.72f else 0.48f),
+                Color.White.copy(alpha = 0.08f),
+                Color.White.copy(alpha = 0.22f)
+            ),
+            start = Offset.Zero,
+            end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY)
+        ),
+        shape = shape
+    )
+
+/** 2.5D 凹陷槽材质（顶部内阴影 + 底部微弱反光沿） */
+fun Modifier.recessed25DWell(
+    shape: androidx.compose.ui.graphics.Shape
+): Modifier = this
+    .clip(shape)
+    .background(
+        Brush.verticalGradient(
+            listOf(Color(0xFF0D0E12), Color(0xFF15171E))
+        )
+    )
+    .border(
+        width = 1.dp,
+        brush = Brush.verticalGradient(
+            listOf(
+                Color.Black.copy(alpha = 0.65f),
+                Color.White.copy(alpha = 0.05f),
+                Color.White.copy(alpha = 0.16f)
+            )
+        ),
+        shape = shape
+    )
 
 @Composable
 fun Panel(
@@ -56,9 +164,7 @@ fun Panel(
 ) {
     Column(
         modifier = modifier
-            .clip(PanelShape)
-            .background(Panel)
-            .border(1.dp, PanelStroke, PanelShape)
+            .tactile25DSurface(shape = PanelShape, elevation = 10.dp)
             .padding(16.dp),
         content = content
     )
@@ -86,7 +192,7 @@ fun SectionLabel(text: String, trailing: String? = null) {
     }
 }
 
-/** OpenUI 语义状态胶囊（12% 语义底 + 亮色文字 + 状态圆点） */
+/** OpenUI 语义状态胶囊（14% 语义底 + 亮色字 + 状态微光点） */
 @Composable
 fun StatusPill(
     text: String,
@@ -130,7 +236,284 @@ fun StatusDot(active: Boolean, modifier: Modifier = Modifier) {
     )
 }
 
-/** 轻量胶囊按钮：图标 + 文案（户外可见 24% 描边） */
+/**
+ * 顶部单行「融合语言灵动岛」：
+ * 把旧版笨重的两层头部合二为一，释放顶部空间；
+ * 点击中间对调按钮时触发 180° 弹簧旋转 + 左右语言 Cinetic `exchange()` 错位滑入滑出。
+ */
+@Composable
+fun UnifiedTopIsland(
+    state: UiState,
+    onSwap: () -> Unit,
+    onPickSource: () -> Unit,
+    onPickTarget: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    var swapCount by remember { mutableIntStateOf(0) }
+    val swapRotation by animateFloatAsState(
+        targetValue = swapCount * 180f,
+        animationSpec = ZrcMotionTokens.MorphSpring,
+        label = "swap-rot"
+    )
+
+    val statusColor by animateColorAsState(
+        targetValue = when {
+            state.voicePhase == VoicePhase.LISTENING || state.listening -> Mint
+            state.voicePhase == VoicePhase.TRANSCRIBING || state.transcribing -> Amber
+            state.voicePhase == VoicePhase.TRANSLATING || state.translating -> Sky
+            state.voicePhase == VoicePhase.SPEAKING || state.speaking -> Mint
+            else -> Mint
+        },
+        animationSpec = tween(300),
+        label = "island-dot"
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // 2.5D 融合语言药丸
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .tactile25DSurface(shape = CircleShape, elevation = 14.dp)
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // 原文语言槽
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .clickable(onClick = onPickSource)
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Box(
+                    Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(statusColor)
+                )
+                Spacer(Modifier.width(7.dp))
+                AnimatedContent(
+                    targetState = Languages.displayName(state.sourceLang),
+                    modifier = Modifier.weight(1f, fill = false),
+                    transitionSpec = {
+                        (slideInHorizontally { it / 3 } + fadeIn(tween(180))) togetherWith
+                            (slideOutHorizontally { -it / 3 } + fadeOut(tween(140)))
+                    },
+                    label = "src-lang-swap"
+                ) { name ->
+                    Text(
+                        text = name,
+                        color = TextMain,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(2.dp))
+                Icon(
+                    Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = TextFaint,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+
+            // 中央 2.5D 凹槽旋转对调按钮
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .recessed25DWell(CircleShape)
+                    .clickable {
+                        swapCount += 1
+                        onSwap()
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.SwapHoriz,
+                    contentDescription = "对调语言",
+                    tint = Mint,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .graphicsLayer { rotationZ = swapRotation }
+                )
+            }
+
+            // 译文语言槽
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .clickable(onClick = onPickTarget)
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Box(
+                    Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(Sky)
+                )
+                Spacer(Modifier.width(7.dp))
+                AnimatedContent(
+                    targetState = Languages.displayName(state.targetLang),
+                    modifier = Modifier.weight(1f, fill = false),
+                    transitionSpec = {
+                        (slideInHorizontally { -it / 3 } + fadeIn(tween(180))) togetherWith
+                            (slideOutHorizontally { it / 3 } + fadeOut(tween(140)))
+                    },
+                    label = "tgt-lang-swap"
+                ) { name ->
+                    Text(
+                        text = name,
+                        color = TextMain,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(2.dp))
+                Icon(
+                    Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = TextFaint,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+        }
+
+        // 2.5D 圆形设置键
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .tactile25DSurface(shape = CircleShape, elevation = 14.dp)
+                .clickable(onClick = onOpenSettings),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Filled.Settings,
+                contentDescription = "设置",
+                tint = TextDim,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+/**
+ * 悬浮灵动胶囊导航栏（替代传统死板矩形 BottomBar）：
+ * 内部发光指示胶囊以 Motion 弹簧物理在「对讲 / 文本」之间液态滑动。
+ */
+@Composable
+fun FloatingPillNav(
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .width(216.dp)
+            .height(54.dp)
+            .tactile25DSurface(
+                shape = CircleShape,
+                elevation = 22.dp,
+                topColor = Color(0xF5262932),
+                bottomColor = Color(0xF514161D)
+            )
+            .padding(4.dp)
+    ) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val slotW = maxWidth / 2
+            val indicatorX by animateDpAsState(
+                targetValue = if (selectedTab == 0) 0.dp else slotW,
+                animationSpec = ZrcMotionTokens.visualSpring(0.30f, bounce = 0.22f),
+                label = "nav-pill-slide"
+            )
+
+            // 弹簧滑移指示胶囊
+            Box(
+                Modifier
+                    .offset(x = indicatorX)
+                    .width(slotW)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(Mint.copy(alpha = 0.22f), Sky.copy(alpha = 0.16f))
+                        )
+                    )
+                    .border(1.dp, Mint.copy(alpha = 0.42f), CircleShape)
+            )
+
+            Row(Modifier.fillMaxSize()) {
+                PillNavItem(
+                    label = "对讲",
+                    icon = Icons.Filled.Mic,
+                    selected = selectedTab == 0,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onSelectTab(0) }
+                )
+                PillNavItem(
+                    label = "文本",
+                    icon = Icons.Filled.Translate,
+                    selected = selectedTab == 1,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onSelectTab(1) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PillNavItem(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    modifier: Modifier,
+    onClick: () -> Unit
+) {
+    val tint by animateColorAsState(
+        targetValue = if (selected) Mint else TextDim,
+        animationSpec = tween(200),
+        label = "nav-tint"
+    )
+    Row(
+        modifier = modifier
+            .fillMaxHeight()
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            ),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = label,
+            color = tint,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+        )
+    }
+}
+
+/** 轻量胶囊按钮：图标 + 文案 */
 @Composable
 fun ActionChip(
     icon: ImageVector,
@@ -147,15 +530,26 @@ fun ActionChip(
     }
     Row(
         modifier = Modifier
-            .clip(ChipShape)
-            .background(if (accent) accentColor.copy(alpha = 0.14f) else WellSunk)
+            .clip(CircleShape)
+            .background(
+                if (accent) {
+                    Brush.verticalGradient(listOf(accentColor.copy(alpha = 0.22f), accentColor.copy(alpha = 0.10f)))
+                } else {
+                    Brush.verticalGradient(listOf(Color(0xFF22242C), Color(0xFF15171D)))
+                }
+            )
             .border(
                 1.dp,
-                if (accent && enabled) accentColor.copy(alpha = 0.42f) else BorderInteractive,
-                ChipShape
+                Brush.verticalGradient(
+                    listOf(
+                        if (accent && enabled) accentColor.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.22f),
+                        Color.Black.copy(alpha = 0.45f)
+                    )
+                ),
+                CircleShape
             )
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 7.dp),
+            .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(icon, contentDescription = text, tint = tint, modifier = Modifier.size(15.dp))
@@ -173,7 +567,7 @@ fun PrimaryAction(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val shape = RoundedCornerShape(16.dp)
+    val shape = CircleShape
     val brush = if (enabled) {
         Brush.horizontalGradient(listOf(Mint, MintDeep))
     } else {
@@ -190,7 +584,7 @@ fun PrimaryAction(
             .clip(shape)
             .background(brush)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 22.dp, vertical = 15.dp),
+            .padding(horizontal = 24.dp, vertical = 15.dp),
         contentAlignment = Alignment.Center
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -199,7 +593,7 @@ fun PrimaryAction(
                 color = if (enabled) Color(0xFF032018) else TextFaint,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.8.sp
+                letterSpacing = 0.6.sp
             )
             if (busy) {
                 Spacer(Modifier.width(10.dp))
@@ -209,7 +603,7 @@ fun PrimaryAction(
     }
 }
 
-/** 三个呼吸的点：默认用亮薄荷绿，确保在暗色 Panel 上清晰可见 */
+/** 三个呼吸的点 */
 @Composable
 fun BusyDots(color: Color = Mint) {
     val transition = rememberInfiniteTransition(label = "busy")
@@ -251,160 +645,5 @@ fun ThinProgress(fraction: Float, modifier: Modifier = Modifier) {
                 .clip(CircleShape)
                 .background(Brush.horizontalGradient(listOf(Mint, Sky)))
         )
-    }
-}
-
-/** 顶部品牌栏，右侧语义状态胶囊可进入设置 */
-@Composable
-fun AppHeader(state: UiState, onOpenSettings: () -> Unit) {
-    val (statusLabel, statusColor) = when {
-        state.voicePhase == VoicePhase.LISTENING || state.listening -> "聆听中" to Mint
-        state.voicePhase == VoicePhase.TRANSCRIBING || state.transcribing -> "识别中" to Amber
-        state.voicePhase == VoicePhase.TRANSLATING || state.translating -> "翻译中" to Sky
-        state.voicePhase == VoicePhase.SPEAKING || state.speaking -> "朗读中" to Mint
-        else -> "离线就绪" to Mint
-    }
-
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        GridMark(24)
-        Spacer(Modifier.width(10.dp))
-        Column {
-            Text(
-                text = "ZRC",
-                color = TextMain,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 2.sp
-            )
-            Text(
-                text = "全离线翻译 · Hy-MT3",
-                color = TextFaint,
-                fontSize = 10.sp
-            )
-        }
-        Spacer(Modifier.weight(1f))
-        Row(
-            Modifier
-                .clip(CircleShape)
-                .background(statusColor.copy(alpha = 0.12f))
-                .border(1.dp, statusColor.copy(alpha = 0.30f), CircleShape)
-                .clickable(onClick = onOpenSettings)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(statusColor)
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = statusLabel,
-                color = statusColor,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Spacer(Modifier.width(6.dp))
-            Icon(
-                Icons.Filled.Settings,
-                contentDescription = "设置",
-                tint = TextDim,
-                modifier = Modifier.size(14.dp)
-            )
-        }
-    }
-}
-
-/** 原文 / 译文语言选择条（W3C Open UI <selectedcontent> 槽位规范） */
-@Composable
-fun LanguageSelectorRow(
-    state: UiState,
-    onSwap: () -> Unit,
-    onPickSource: () -> Unit,
-    onPickTarget: () -> Unit
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        LangButton(
-            label = "原文",
-            value = Languages.displayName(state.sourceLang),
-            accentColor = Mint,
-            modifier = Modifier.weight(1f),
-            onClick = onPickSource
-        )
-        Spacer(Modifier.width(8.dp))
-        Box(
-            Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .background(Panel)
-                .border(1.dp, BorderInteractive, CircleShape)
-                .clickable(onClick = onSwap),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                Icons.Filled.SwapHoriz,
-                contentDescription = "对调语言",
-                tint = Mint,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-        Spacer(Modifier.width(8.dp))
-        LangButton(
-            label = "译文",
-            value = Languages.displayName(state.targetLang),
-            accentColor = Sky,
-            modifier = Modifier.weight(1f),
-            onClick = onPickTarget
-        )
-    }
-}
-
-@Composable
-fun LangButton(
-    label: String,
-    value: String,
-    accentColor: Color = Mint,
-    modifier: Modifier,
-    onClick: () -> Unit
-) {
-    val shape = RoundedCornerShape(16.dp)
-    Column(
-        modifier
-            .clip(shape)
-            .background(Panel)
-            .border(1.dp, BorderInteractive, shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier
-                    .size(5.dp)
-                    .clip(CircleShape)
-                    .background(accentColor)
-            )
-            Spacer(Modifier.width(5.dp))
-            Text(text = label, color = TextDim, fontSize = 10.sp)
-        }
-        Spacer(Modifier.height(3.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = value,
-                color = TextMain,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
-            )
-            Spacer(Modifier.width(6.dp))
-            Icon(
-                Icons.Filled.KeyboardArrowDown,
-                contentDescription = null,
-                tint = TextDim,
-                modifier = Modifier.size(16.dp)
-            )
-        }
     }
 }
