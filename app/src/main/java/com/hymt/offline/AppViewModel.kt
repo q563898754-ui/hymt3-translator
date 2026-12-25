@@ -1,7 +1,11 @@
 package com.hymt.offline
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
@@ -22,13 +26,15 @@ import com.hymt.offline.speech.LocalAsrEngine
 import com.hymt.offline.speech.LocalTtsEngine
 import com.hymt.offline.speech.Speaker
 import com.hymt.offline.speech.VoiceInput
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
@@ -43,6 +49,21 @@ sealed interface ModelStatus {
 
 enum class PickerTarget { SOURCE, TARGET }
 
+enum class SpeakerSide { MINE, PARTNER }
+
+enum class VoicePhase { IDLE, LISTENING, TRANSCRIBING, TRANSLATING, SPEAKING }
+
+data class ConversationTurn(
+    val id: Long,
+    val side: SpeakerSide,
+    val sourceLang: String,
+    val targetLang: String,
+    val sourceText: String,
+    val targetText: String,
+    val stats: String? = null,
+    val showCyrillic: Boolean = false
+)
+
 data class AsrDownloadState(
     val type: AsrModelType,
     val done: Long,
@@ -56,8 +77,8 @@ data class TtsDownloadState(
 )
 
 data class UiState(
-    val sourceLang: String = Languages.AUTO,
-    val targetLang: String = "en",
+    val sourceLang: String = "zh",
+    val targetLang: String = "uz",
     val sourceText: String = "",
     val output: String = "",
     val translating: Boolean = false,
@@ -67,6 +88,11 @@ data class UiState(
     val transcribing: Boolean = false,
     val speaking: Boolean = false,
     val partial: String = "",
+    val voicePhase: VoicePhase = VoicePhase.IDLE,
+    val activeSpeakerSide: SpeakerSide? = null,
+    val activeAsrUsed: AsrModelType? = null,
+    val voiceTurns: List<ConversationTurn> = emptyList(),
+    val voiceLiveOutput: String = "",
     val history: List<HistoryItem> = emptyList(),
     val message: String? = null,
     val picker: PickerTarget? = null,
@@ -92,12 +118,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val ttsModels = TtsModelManager(app)
     private val localTts = LocalTtsEngine(ttsModels)
     private val audioRecorder = AudioRecorder()
+    private val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val historyRepo = HistoryRepository(app)
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     private val _state = MutableStateFlow(
         UiState(
-            sourceLang = prefs.getString(KEY_SOURCE, Languages.AUTO) ?: Languages.AUTO,
+            sourceLang = prefs.getString(KEY_SOURCE, "zh") ?: "zh",
             targetLang = prefs.getString(KEY_TARGET, "en") ?: "en",
             history = historyRepo.load(),
             freeSpaceGb = models.freeSpaceBytes() / 1_000_000_000.0,
@@ -122,9 +149,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var lastProgressEmit = 0L
     private var lastAsrProgressEmit = 0L
     private var lastTtsProgressEmit = 0L
+    private var pendingSharedText: String? = null
+    private var focusRequest: AudioFocusRequest? = null
 
     init {
         bootstrap()
+    }
+
+    /** 供 UI 层 60fps 声波直接消费的峰值 RMS（0f..1f，零重组） */
+    fun consumeMicPeakRms(): Float = audioRecorder.consumePeakRms()
+
+    /** 响应系统低内存回调，主动释放闲置的 ASR / TTS ONNX 会话保护 8GB 机型 */
+    fun onTrimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            val s = _state.value
+            if (!s.transcribing && s.voicePhase != VoicePhase.TRANSCRIBING) {
+                viewModelScope.launch(Dispatchers.IO) { localAsr.release() }
+            }
+            if (!s.speaking && s.voicePhase != VoicePhase.SPEAKING) {
+                viewModelScope.launch(Dispatchers.IO) { localTts.release() }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 模型
@@ -147,6 +192,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         result.onSuccess {
             _state.update { it.copy(modelStatus = ModelStatus.Ready) }
+            val queued = pendingSharedText
+            if (!queued.isNullOrBlank()) {
+                pendingSharedText = null
+                _state.update { it.copy(sourceText = queued) }
+                translate()
+            }
         }.onFailure { e ->
             _state.update {
                 it.copy(modelStatus = ModelStatus.Failed(e.message ?: "模型加载失败"))
@@ -169,12 +220,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             result.onSuccess { file ->
                 loadModelWithProgress(file)
             }.onFailure { e ->
-                if (e is kotlinx.coroutines.CancellationException) return@launch
+                if (e is CancellationException) {
+                    _state.update { it.copy(modelStatus = ModelStatus.Missing) }
+                    return@launch
+                }
                 _state.update {
                     it.copy(modelStatus = ModelStatus.Failed(e.message ?: "下载失败"))
                 }
             }
         }
+    }
+
+    fun cancelModelPrepare() {
+        prepareJob?.cancel()
+        prepareJob = null
+        _state.update { it.copy(modelStatus = ModelStatus.Missing, message = "已取消模型下载") }
     }
 
     fun importModel(uri: Uri) {
@@ -187,7 +247,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             result.onSuccess { file ->
                 loadModelWithProgress(file)
             }.onFailure { e ->
-                if (e is kotlinx.coroutines.CancellationException) return@launch
+                if (e is CancellationException) {
+                    _state.update { it.copy(modelStatus = ModelStatus.Missing) }
+                    return@launch
+                }
                 _state.update {
                     it.copy(modelStatus = ModelStatus.Failed(e.message ?: "导入失败"))
                 }
@@ -205,13 +268,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 安全删除模型：先取消并等待正在进行的全部 JNI 推理结束，再关闭原生句柄，防止 SIGSEGV */
     fun deleteModel() {
-        translateJob?.cancel()
-        engine.cancel()
-        withContextMain {
-            engine.close()
-            models.deleteModel()
-            _state.update { it.copy(modelStatus = ModelStatus.Missing, output = "", stats = null) }
+        viewModelScope.launch {
+            engine.cancel()
+            translateJob?.cancelAndJoin()
+            translateJob = null
+            asrTranscribeJob?.cancelAndJoin()
+            asrTranscribeJob = null
+            withContext(Dispatchers.IO) {
+                engine.close()
+                models.deleteModel()
+            }
+            _state.update {
+                it.copy(
+                    modelStatus = ModelStatus.Missing,
+                    translating = false,
+                    output = "",
+                    stats = null,
+                    freeSpaceGb = models.freeSpaceBytes() / 1_000_000_000.0
+                )
+            }
         }
     }
 
@@ -227,14 +304,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ---------------------------------------------------------------- 翻译
+    // ---------------------------------------------------------------- 文本翻译
 
     fun onSourceTextChange(text: String) {
         _state.update { it.copy(sourceText = text) }
     }
 
     fun setSharedText(text: String) {
-        _state.update { it.copy(sourceText = text.trim()) }
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        if (_state.value.modelStatus != ModelStatus.Ready) {
+            pendingSharedText = cleaned
+            _state.update { it.copy(sourceText = cleaned) }
+            return
+        }
+        _state.update { it.copy(sourceText = cleaned) }
         translate()
     }
 
@@ -296,8 +380,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         translateJob?.cancel()
         translateJob = viewModelScope.launch {
             _state.update {
-                it.copy(translating = true, output = "", stats = null, message = null,
-                    partial = "")
+                it.copy(translating = true, output = "", stats = null, message = null, partial = "")
             }
             val builder = StringBuilder()
             val startedAt = SystemClock.elapsedRealtime()
@@ -317,45 +400,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val elapsedMs = SystemClock.elapsedRealtime() - startedAt
             outcome.onSuccess { tokens ->
                 val seconds = (elapsedMs / 1000.0).coerceAtLeast(0.001)
-                val text = builder.toString().trim()
-                val stats = if (text.isEmpty()) null else String.format(
+                val outText = builder.toString().trim()
+                val stats = if (outText.isEmpty()) null else String.format(
                     Locale.US, "%.1f tok/s · %.1fs · %d 字符",
-                    if (deltas > 0) deltas / seconds else 0.0, seconds, text.length
+                    if (deltas > 0) deltas / seconds else 0.0, seconds, outText.length
                 )
                 _state.update {
                     it.copy(
                         translating = false,
-                        output = text,
+                        output = outText,
                         stats = stats,
                         message = when {
                             tokens == -3 -> "原文过长，请分段翻译"
                             truncated -> "原文超过 ${PromptBuilder.MAX_SOURCE_CHARS} 字符，已截断"
-                            text.isEmpty() -> "模型没有返回译文，可尝试重试"
+                            outText.isEmpty() -> "模型没有返回译文，可尝试重试"
                             else -> null
                         }
                     )
                 }
-                if (text.isNotEmpty()) {
-                    val item = HistoryItem(
-                        id = System.currentTimeMillis(),
-                        time = System.currentTimeMillis(),
-                        sourceLang = _state.value.sourceLang,
-                        targetLang = _state.value.targetLang,
-                        source = current.sourceText.trim(),
-                        target = text
-                    )
-                    val merged = historyRepo.add(_state.value.history, item)
-                    _state.update { it.copy(history = merged) }
+                if (outText.isNotEmpty()) {
+                    recordHistory(_state.value.sourceLang, _state.value.targetLang, text, outText)
                     if (_state.value.autoSpeak) {
-                        speakAuto()
+                        speakInternal(text = outText, langCode = _state.value.targetLang, manual = false, fromVoice = false)
                     }
                 }
             }.onFailure { e ->
-                _state.update {
-                    it.copy(
-                        translating = false,
-                        message = "翻译失败：${e.message ?: "未知错误"}"
-                    )
+                if (e is CancellationException) {
+                    _state.update { it.copy(translating = false) }
+                } else {
+                    _state.update {
+                        it.copy(
+                            translating = false,
+                            message = "翻译失败：${e.message ?: "未知错误"}"
+                        )
+                    }
                 }
             }
         }
@@ -390,50 +468,79 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(message = null) }
     }
 
-    // ---------------------------------------------------------------- 语音
+    // ---------------------------------------------------------------- 双人面对面对讲（独立状态机）
 
-    fun toggleListening(localeTag: String) {
-        val current = _state.value
-        if (current.useLocalAsr) {
-            toggleLocalListening()
-            return
+    /** 己方与对方说话的实际语种对（当 sourceLang 为 AUTO 时，己方默认取中文或英语） */
+    fun voicePairLanguages(): Pair<String, String> {
+        val s = _state.value
+        val mine = if (s.sourceLang == Languages.AUTO) {
+            if (s.targetLang == "zh") "en" else "zh"
+        } else {
+            s.sourceLang
         }
-        val input = ensureVoice()
-        if (current.listening) {
-            input.stop()
-            _state.update { it.copy(listening = false, partial = "") }
-            return
-        }
-        _state.update { it.copy(listening = true, partial = "", message = null) }
-        input.start(localeTag)
+        val partner = s.targetLang
+        return mine to partner
     }
 
-    private fun toggleLocalListening() {
+    /**
+     * 双按钮面对面对讲入口：
+     * - 点击正在录音的一侧 → 立即结束录音并识别
+     * - 点击空闲状态下的己方/对方按钮 → 自动打断朗读 → 按语种自动路由 SenseVoice/Whisper → 翻译 → 自动朗读
+     */
+    fun toggleVoiceTurn(side: SpeakerSide) {
         val current = _state.value
-        if (current.transcribing) return
-        if (current.listening) {
-            audioRecorder.stop()
+        if (current.voicePhase == VoicePhase.TRANSCRIBING || current.voicePhase == VoicePhase.TRANSLATING) {
+            return
+        }
+        if (current.voicePhase == VoicePhase.LISTENING) {
+            if (current.useLocalAsr) {
+                audioRecorder.stop()
+            } else {
+                voice?.stop()
+                _state.update {
+                    it.copy(
+                        listening = false,
+                        voicePhase = VoicePhase.IDLE,
+                        activeSpeakerSide = null,
+                        partial = ""
+                    )
+                }
+            }
             return
         }
 
-        val installed = asrModels.installedSet()
-        _state.update { it.copy(installedAsrModels = installed) }
+        // 开始录音前立即停止正在播放的朗读，杜绝自录回声
+        stopSpeaking()
 
-        val targetModel = when {
-            current.activeAsrModel in installed -> current.activeAsrModel
-            installed.isNotEmpty() -> {
-                val fallback = installed.first()
-                prefs.edit().putString(KEY_ASR_MODEL, fallback.id).apply()
-                _state.update { it.copy(activeAsrModel = fallback) }
-                fallback
-            }
-            else -> {
-                _state.update { it.copy(needAsrSetup = true) }
-                return
-            }
+        val (mineLang, partnerLang) = voicePairLanguages()
+        val srcLang = if (side == SpeakerSide.MINE) mineLang else partnerLang
+        val tgtLang = if (side == SpeakerSide.MINE) partnerLang else mineLang
+
+        if (!current.useLocalAsr) {
+            val localeTag = Languages.of(srcLang)?.localeTag ?: "zh-CN"
+            startSystemVoiceForTurn(side, srcLang, tgtLang, localeTag)
+            return
         }
 
-        _state.update { it.copy(listening = true, partial = "正在聆听…", message = null) }
+        val routedModel = resolveAsrModelFor(srcLang)
+        if (routedModel == null) {
+            _state.update { it.copy(needAsrSetup = true) }
+            return
+        }
+
+        val focusToken = requestAudioFocus()
+        _state.update {
+            it.copy(
+                listening = true,
+                voicePhase = VoicePhase.LISTENING,
+                activeSpeakerSide = side,
+                activeAsrUsed = routedModel,
+                partial = "正在聆听…",
+                voiceLiveOutput = "",
+                message = null
+            )
+        }
+
         audioRecorder.start(
             scope = viewModelScope,
             autoStopOnSilence = true,
@@ -447,9 +554,279 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(partial = hint) }
             },
             onFinished = { samples ->
-                transcribeLocalAudio(samples, targetModel)
+                abandonAudioFocus(focusToken)
+                runVoicePipeline(samples, routedModel, side, srcLang, tgtLang)
             },
             onError = { msg ->
+                abandonAudioFocus(focusToken)
+                _state.update {
+                    it.copy(
+                        listening = false,
+                        transcribing = false,
+                        voicePhase = VoicePhase.IDLE,
+                        activeSpeakerSide = null,
+                        partial = "",
+                        message = msg
+                    )
+                }
+            }
+        )
+    }
+
+    /** 手势被系统 Cancel 或用户主动放弃时取消录音（不提交音频） */
+    fun cancelVoiceListening() {
+        if (_state.value.voicePhase == VoicePhase.LISTENING || _state.value.listening) {
+            audioRecorder.cancel()
+            voice?.stop()
+            abandonAudioFocus()
+            _state.update {
+                it.copy(
+                    listening = false,
+                    voicePhase = VoicePhase.IDLE,
+                    activeSpeakerSide = null,
+                    partial = ""
+                )
+            }
+        }
+    }
+
+    private fun runVoicePipeline(
+        samples: FloatArray,
+        modelType: AsrModelType,
+        side: SpeakerSide,
+        srcLang: String,
+        tgtLang: String
+    ) {
+        asrTranscribeJob?.cancel()
+        asrTranscribeJob = viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    listening = false,
+                    transcribing = true,
+                    voicePhase = VoicePhase.TRANSCRIBING,
+                    partial = "正在离线识别（${modelType.title}）…"
+                )
+            }
+
+            val asrOutcome = withContext(Dispatchers.Default) {
+                runCatching {
+                    localAsr.transcribe(samples, AudioRecorder.SAMPLE_RATE, modelType, srcLang)
+                }
+            }
+
+            val recognized = asrOutcome.getOrElse { e ->
+                _state.update {
+                    it.copy(
+                        transcribing = false,
+                        voicePhase = VoicePhase.IDLE,
+                        activeSpeakerSide = null,
+                        partial = "",
+                        message = "本地识别失败：${e.message ?: "未知错误"}"
+                    )
+                }
+                return@launch
+            }
+
+            if (recognized.isBlank()) {
+                _state.update {
+                    it.copy(
+                        transcribing = false,
+                        voicePhase = VoicePhase.IDLE,
+                        activeSpeakerSide = null,
+                        partial = "",
+                        message = "没有识别到有效语音，请重试"
+                    )
+                }
+                return@launch
+            }
+
+            translateVoiceTurn(side, srcLang, tgtLang, recognized)
+        }
+    }
+
+    private suspend fun translateVoiceTurn(
+        side: SpeakerSide,
+        srcLang: String,
+        tgtLang: String,
+        recognizedText: String
+    ) {
+        if (_state.value.modelStatus != ModelStatus.Ready) {
+            _state.update {
+                it.copy(
+                    transcribing = false,
+                    voicePhase = VoicePhase.IDLE,
+                    activeSpeakerSide = null,
+                    partial = "",
+                    message = "请先准备 Hy-MT3-1.8B 模型"
+                )
+            }
+            return
+        }
+        val target = Languages.of(tgtLang) ?: return
+        val prompt = PromptBuilder.build(target.zh, recognizedText)
+
+        _state.update {
+            it.copy(
+                transcribing = false,
+                translating = true,
+                voicePhase = VoicePhase.TRANSLATING,
+                partial = recognizedText,
+                voiceLiveOutput = ""
+            )
+        }
+
+        val builder = StringBuilder()
+        val startedAt = SystemClock.elapsedRealtime()
+        var deltas = 0
+
+        val outcome = withContext(Dispatchers.Default) {
+            runCatching {
+                engine.translate(prompt, MAX_NEW_TOKENS) { delta ->
+                    deltas += 1
+                    builder.append(delta)
+                    val snapshot = builder.toString()
+                    _state.update { it.copy(voiceLiveOutput = snapshot) }
+                }
+            }
+        }
+
+        val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+        outcome.onSuccess {
+            val seconds = (elapsedMs / 1000.0).coerceAtLeast(0.001)
+            val outText = builder.toString().trim()
+            val stats = if (outText.isEmpty()) null else String.format(
+                Locale.US, "%.1f tok/s · %.1fs",
+                if (deltas > 0) deltas / seconds else 0.0, seconds
+            )
+            if (outText.isNotEmpty()) {
+                val turn = ConversationTurn(
+                    id = System.currentTimeMillis(),
+                    side = side,
+                    sourceLang = srcLang,
+                    targetLang = tgtLang,
+                    sourceText = recognizedText,
+                    targetText = outText,
+                    stats = stats
+                )
+                _state.update {
+                    it.copy(
+                        translating = false,
+                        voicePhase = VoicePhase.IDLE,
+                        activeSpeakerSide = null,
+                        partial = "",
+                        voiceLiveOutput = "",
+                        voiceTurns = (listOf(turn) + it.voiceTurns).take(40)
+                    )
+                }
+                recordHistory(srcLang, tgtLang, recognizedText, outText)
+                if (_state.value.autoSpeak) {
+                    speakInternal(text = outText, langCode = tgtLang, manual = false, fromVoice = true)
+                }
+            } else {
+                _state.update {
+                    it.copy(
+                        translating = false,
+                        voicePhase = VoicePhase.IDLE,
+                        activeSpeakerSide = null,
+                        partial = "",
+                        voiceLiveOutput = "",
+                        message = "模型没有返回译文，可重试"
+                    )
+                }
+            }
+        }.onFailure { e ->
+            _state.update {
+                it.copy(
+                    translating = false,
+                    voicePhase = VoicePhase.IDLE,
+                    activeSpeakerSide = null,
+                    partial = "",
+                    voiceLiveOutput = "",
+                    message = if (e is CancellationException) null else "翻译失败：${e.message ?: "未知错误"}"
+                )
+            }
+        }
+    }
+
+    fun toggleTurnCyrillic(turnId: Long) {
+        _state.update { s ->
+            s.copy(
+                voiceTurns = s.voiceTurns.map { turn ->
+                    if (turn.id == turnId) turn.copy(showCyrillic = !turn.showCyrillic) else turn
+                }
+            )
+        }
+    }
+
+    fun replayTurn(turn: ConversationTurn) {
+        speakInternal(text = turn.targetText, langCode = turn.targetLang, manual = true, fromVoice = true)
+    }
+
+    fun clearVoiceTurns() {
+        _state.update { it.copy(voiceTurns = emptyList(), voiceLiveOutput = "") }
+    }
+
+    // ---------------------------------------------------------------- 文本页语音输入
+
+    fun toggleListening(localeTag: String) {
+        val current = _state.value
+        if (current.useLocalAsr) {
+            toggleLocalTextListening()
+            return
+        }
+        stopSpeaking()
+        val input = ensureVoice()
+        if (current.listening) {
+            input.stop()
+            _state.update { it.copy(listening = false, partial = "") }
+            return
+        }
+        _state.update { it.copy(listening = true, partial = "", message = null) }
+        input.start(localeTag)
+    }
+
+    private fun toggleLocalTextListening() {
+        val current = _state.value
+        if (current.transcribing) return
+        if (current.listening) {
+            audioRecorder.stop()
+            return
+        }
+
+        stopSpeaking()
+        val routedModel = resolveAsrModelFor(current.sourceLang)
+        if (routedModel == null) {
+            _state.update { it.copy(needAsrSetup = true) }
+            return
+        }
+
+        val focusToken = requestAudioFocus()
+        _state.update {
+            it.copy(
+                listening = true,
+                activeAsrUsed = routedModel,
+                partial = "正在聆听…",
+                message = null
+            )
+        }
+        audioRecorder.start(
+            scope = viewModelScope,
+            autoStopOnSilence = true,
+            onProgress = { elapsedSec, speaking ->
+                val hint = String.format(
+                    Locale.US,
+                    "%.1fs · %s",
+                    elapsedSec,
+                    if (speaking) "检测到人声" else "请说话…"
+                )
+                _state.update { it.copy(partial = hint) }
+            },
+            onFinished = { samples ->
+                abandonAudioFocus(focusToken)
+                transcribeLocalTextAudio(samples, routedModel)
+            },
+            onError = { msg ->
+                abandonAudioFocus(focusToken)
                 _state.update {
                     it.copy(listening = false, transcribing = false, partial = "", message = msg)
                 }
@@ -457,7 +834,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    private fun transcribeLocalAudio(samples: FloatArray, modelType: AsrModelType) {
+    private fun transcribeLocalTextAudio(samples: FloatArray, modelType: AsrModelType) {
         asrTranscribeJob?.cancel()
         asrTranscribeJob = viewModelScope.launch {
             _state.update {
@@ -503,6 +880,81 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 语言感知自动 ASR 路由（单槽位安全，零手动切模型）：
+     * - 中/英/日/韩/粤：优先 SenseVoice-Small，未装则回退 Whisper Base
+     * - 乌兹别克语等 99 语种：优先 Whisper Base，未装则回退 SenseVoice-Small（并轻提示）
+     */
+    private fun resolveAsrModelFor(langCode: String): AsrModelType? {
+        val installed = asrModels.installedSet()
+        _state.update { it.copy(installedAsrModels = installed) }
+        if (installed.isEmpty()) return null
+
+        val preferred = if (LocalAsrEngine.prefersSenseVoice(langCode)) {
+            AsrModelType.SENSE_VOICE
+        } else {
+            AsrModelType.WHISPER_BASE
+        }
+        return when {
+            preferred in installed -> preferred
+            else -> installed.first()
+        }
+    }
+
+    private fun startSystemVoiceForTurn(
+        side: SpeakerSide,
+        srcLang: String,
+        tgtLang: String,
+        localeTag: String
+    ) {
+        val input = VoiceInput(getApplication()).apply {
+            onPartial = { text -> _state.update { it.copy(partial = text) } }
+            onListeningChanged = { listening ->
+                _state.update {
+                    it.copy(
+                        listening = listening,
+                        voicePhase = when {
+                            listening -> VoicePhase.LISTENING
+                            it.voicePhase == VoicePhase.LISTENING -> VoicePhase.IDLE
+                            else -> it.voicePhase
+                        },
+                        activeSpeakerSide = if (!listening && it.voicePhase == VoicePhase.LISTENING) null else it.activeSpeakerSide
+                    )
+                }
+            }
+            onError = { msg ->
+                _state.update {
+                    it.copy(
+                        listening = false,
+                        voicePhase = VoicePhase.IDLE,
+                        activeSpeakerSide = null,
+                        partial = "",
+                        message = msg
+                    )
+                }
+            }
+            onResult = { text ->
+                viewModelScope.launch {
+                    translateVoiceTurn(side, srcLang, tgtLang, text.trim())
+                }
+            }
+        }
+        voice?.release()
+        voice = input
+        _state.update {
+            it.copy(
+                listening = true,
+                voicePhase = VoicePhase.LISTENING,
+                activeSpeakerSide = side,
+                partial = "",
+                message = null
+            )
+        }
+        input.start(localeTag)
+    }
+
+    // ---------------------------------------------------------------- ASR 模型管理
+
     fun toggleUseLocalAsr() {
         val next = !_state.value.useLocalAsr
         if (next) {
@@ -511,7 +963,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             audioRecorder.cancel()
         }
         prefs.edit().putBoolean(KEY_USE_LOCAL_ASR, next).apply()
-        _state.update { it.copy(useLocalAsr = next, listening = false, partial = "") }
+        _state.update {
+            it.copy(useLocalAsr = next, listening = false, voicePhase = VoicePhase.IDLE, partial = "")
+        }
     }
 
     fun selectAsrModel(type: AsrModelType) {
@@ -524,7 +978,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 activeAsrModel = type,
                 installedAsrModels = asrModels.installedSet(),
-                message = "已切换本地语音模型：${type.title}"
+                message = "首选语音模型已设为 ${type.title}（双模型均安装时将按语种自动调度）"
             )
         }
     }
@@ -532,6 +986,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun downloadAsrModel(type: AsrModelType) {
         if (_state.value.asrDownload != null) {
             _state.update { it.copy(message = "已有语音模型正在下载中") }
+            return
+        }
+        val required = (type.approxMb + 150) * 1_000_000L
+        if (models.freeSpaceBytes() < required) {
+            _state.update { it.copy(message = "剩余存储空间不足，无法下载 ${type.title}") }
             return
         }
         _state.update { it.copy(needAsrSetup = false) }
@@ -561,7 +1020,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             }.onFailure { e ->
-                if (e is kotlinx.coroutines.CancellationException) {
+                if (e is CancellationException) {
                     _state.update { it.copy(asrDownload = null) }
                     return@launch
                 }
@@ -605,45 +1064,76 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(needAsrSetup = false) }
     }
 
+    // ---------------------------------------------------------------- 离线朗读（TTS）
+
     fun speakOutput() {
-        speakInternal(manual = true)
-    }
-
-    /** 自动朗读：优先内置离线 TTS，未下载时只轻提示，不弹模态框挡住界面 */
-    private fun speakAuto() {
-        speakInternal(manual = false)
-    }
-
-    private fun speakInternal(manual: Boolean) {
         val current = _state.value
-        val text = current.output.trim()
-        if (text.isEmpty()) return
+        speakInternal(text = current.output, langCode = current.targetLang, manual = true, fromVoice = false)
+    }
 
-        val langCode = current.targetLang
+    fun stopSpeaking() {
+        ttsSpeakJob?.cancel()
+        ttsSpeakJob = null
+        localTts.stopPlayback()
+        speaker?.stop()
+        abandonAudioFocus()
+        _state.update {
+            it.copy(
+                speaking = false,
+                voicePhase = if (it.voicePhase == VoicePhase.SPEAKING) VoicePhase.IDLE else it.voicePhase
+            )
+        }
+    }
+
+    private fun speakInternal(
+        text: String,
+        langCode: String,
+        manual: Boolean,
+        fromVoice: Boolean
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+
         val offlinePack = TtsVoicePack.forLanguage(langCode)
 
-        // 1. 优先走内置 sherpa-onnx 离线朗读（完全不依赖手机系统 TTS）
         if (offlinePack != null && localTts.canSpeak(langCode)) {
+            if (isMediaVolumeMuted()) {
+                _state.update { it.copy(message = "媒体音量为 0，请调大手机音量") }
+            }
             ttsSpeakJob?.cancel()
             localTts.stopPlayback()
             ttsSpeakJob = viewModelScope.launch {
-                _state.update { it.copy(speaking = true) }
-                val outcome = withContext(Dispatchers.Default) {
-                    runCatching { localTts.speakBlocking(text, langCode) }
+                val focusToken = requestAudioFocus()
+                _state.update {
+                    it.copy(
+                        speaking = true,
+                        voicePhase = if (fromVoice) VoicePhase.SPEAKING else it.voicePhase
+                    )
                 }
-                _state.update { it.copy(speaking = false) }
-                outcome.onFailure { e ->
-                    if (e !is kotlinx.coroutines.CancellationException) {
-                        _state.update {
-                            it.copy(message = "离线朗读失败：${e.message ?: "未知错误"}")
+                try {
+                    val outcome = withContext(Dispatchers.Default) {
+                        runCatching { localTts.speakBlocking(clean, langCode) }
+                    }
+                    outcome.onFailure { e ->
+                        if (e !is CancellationException) {
+                            _state.update {
+                                it.copy(message = "离线朗读失败：${e.message ?: "未知错误"}")
+                            }
                         }
+                    }
+                } finally {
+                    abandonAudioFocus(focusToken)
+                    _state.update {
+                        it.copy(
+                            speaking = false,
+                            voicePhase = if (it.voicePhase == VoicePhase.SPEAKING) VoicePhase.IDLE else it.voicePhase
+                        )
                     }
                 }
             }
             return
         }
 
-        // 2. 支持内置语音包（中/英/乌兹别克语）但尚未下载 → 引导一键下载
         if (offlinePack != null) {
             if (manual) {
                 _state.update { it.copy(missingTtsPack = offlinePack) }
@@ -655,15 +1145,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        // 3. 其它语种回退到系统 TTS / RHVoice
         val localeTag = Languages.of(langCode)?.localeTag ?: "en"
         manualSpeak = manual
-        ensureSpeaker().speak(text, localeTag)
+        ensureSpeaker().speak(clean, localeTag)
     }
 
     fun downloadTtsPack(pack: TtsVoicePack) {
         if (_state.value.ttsDownload != null) {
             _state.update { it.copy(message = "已有语音包正在下载中") }
+            return
+        }
+        val required = (pack.approxMb + 100) * 1_000_000L
+        if (models.freeSpaceBytes() < required) {
+            _state.update { it.copy(message = "剩余存储空间不足，无法下载 ${pack.title}") }
             return
         }
         _state.update { it.copy(missingTtsPack = null) }
@@ -691,7 +1185,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             }.onFailure { e ->
-                if (e is kotlinx.coroutines.CancellationException) {
+                if (e is CancellationException) {
                     _state.update { it.copy(ttsDownload = null) }
                     return@launch
                 }
@@ -728,11 +1222,53 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(missingTtsPack = null) }
     }
 
-    /** 对讲机模式的核心开关：译文生成完自动朗读给对方听 */
     fun toggleAutoSpeak() {
         val next = !_state.value.autoSpeak
         prefs.edit().putBoolean(KEY_AUTO_SPEAK, next).apply()
         _state.update { it.copy(autoSpeak = next) }
+    }
+
+    private fun recordHistory(srcLang: String, tgtLang: String, src: String, tgt: String) {
+        val item = HistoryItem(
+            id = System.currentTimeMillis(),
+            time = System.currentTimeMillis(),
+            sourceLang = srcLang,
+            targetLang = tgtLang,
+            source = src,
+            target = tgt
+        )
+        val merged = historyRepo.add(_state.value.history, item)
+        _state.update { it.copy(history = merged) }
+    }
+
+    private fun isMediaVolumeMuted(): Boolean {
+        val am = audioManager ?: return false
+        return runCatching { am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0 }.getOrDefault(false)
+    }
+
+    private fun requestAudioFocus(): AudioFocusRequest? {
+        val am = audioManager ?: return null
+        return runCatching {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .build()
+            focusRequest = req
+            am.requestAudioFocus(req)
+            req
+        }.getOrNull()
+    }
+
+    private fun abandonAudioFocus(token: AudioFocusRequest? = null) {
+        val am = audioManager ?: return
+        val current = focusRequest ?: return
+        if (token != null && current !== token) return
+        focusRequest = null
+        runCatching { am.abandonAudioFocusRequest(current) }
     }
 
     private fun ensureVoice(): VoiceInput = voice ?: VoiceInput(getApplication()).also { input ->
@@ -762,10 +1298,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         "检测到：" + issue.detected.joinToString()
                     }
-                    "系统没有可用的语音合成引擎（$detail）。建议安装 RHVoice 这类开源语音引擎，再到系统「文字转语音」里选择它。"
+                    "系统没有可用的语音合成引擎（$detail）。建议在设置中下载内置离线语音包。"
                 }
                 is Speaker.Issue.NoVoice ->
-                    "当前语音引擎缺少「${issue.languageName}」的语音包。可以在系统「文字转语音」里把首选引擎换成支持该语言的引擎（例如 RHVoice 提供乌兹别克语）。"
+                    "当前语音引擎缺少「${issue.languageName}」的语音包。"
             }
             if (manualSpeak) {
                 _state.update { it.copy(speechIssue = msg) }
@@ -780,10 +1316,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(speechIssue = null) }
     }
 
-    /**
-     * 系统语音包不覆盖目标语言时的兜底：用英语引擎近似朗读。
-     * 对乌兹别克语、斯瓦希里语这类拉丁字母语言，至少能听出大意。
-     */
     fun speakWithEnglishFallback() {
         val out = _state.value.output
         dismissSpeechIssue()
@@ -792,15 +1324,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(message = "该语言无语音包，已用英语语音近似朗读") }
     }
 
-    private fun withContextMain(block: () -> Unit) {
-        viewModelScope.launch(Dispatchers.Main) { block() }
-    }
-
     override fun onCleared() {
         super.onCleared()
         audioRecorder.cancel()
         localAsr.release()
         localTts.release()
+        abandonAudioFocus()
         voice?.release()
         speaker?.release()
         engine.close()

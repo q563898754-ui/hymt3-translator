@@ -134,8 +134,8 @@ object Languages {
     private val collator: Collator = Collator.getInstance(Locale.CHINA)
 
     val popularCodes: List<String> = listOf(
-        "zh", "en", "ja", "ko", "fr", "de", "es", "ru",
-        "ar", "pt", "it", "th", "vi", "id", "hi", "tr"
+        "zh", "en", "uz", "ru", "ja", "ko", "fr", "de",
+        "es", "ar", "pt", "it", "th", "vi", "id", "tr"
     )
 
     val popular: List<Lang> = popularCodes.mapNotNull { byCode[it] }

@@ -7,13 +7,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -48,6 +51,7 @@ fun ModelSetupScreen(
     status: ModelStatus,
     freeSpaceGb: Double,
     onDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
     onImport: () -> Unit,
     onDelete: () -> Unit,
     onClose: (() -> Unit)? = null
@@ -71,8 +75,9 @@ fun ModelSetupScreen(
         Column(
             Modifier
                 .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 22.dp, vertical = 28.dp),
+                .padding(horizontal = 22.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(
@@ -159,12 +164,22 @@ fun ModelSetupScreen(
                 Spacer(Modifier.height(16.dp))
 
                 when (status) {
-                    is ModelStatus.Downloading -> ProgressBlock(
-                        title = "正在下载模型",
-                        done = status.done,
-                        total = status.total,
-                        hint = "支持断点续传，可随时退出"
-                    )
+                    is ModelStatus.Downloading -> {
+                        ProgressBlock(
+                            title = "正在下载模型",
+                            done = status.done,
+                            total = status.total,
+                            hint = "支持断点续传，可随时取消"
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        ActionChip(
+                            icon = Icons.Filled.Close,
+                            text = "取消下载",
+                            accent = true,
+                            accentColor = Danger,
+                            onClick = onCancelDownload
+                        )
+                    }
 
                     is ModelStatus.Copying -> ProgressBlock(
                         title = "正在导入本地模型",

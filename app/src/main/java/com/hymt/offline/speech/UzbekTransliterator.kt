@@ -3,34 +3,41 @@ package com.hymt.offline.speech
 /**
  * 乌兹别克语拉丁字母 → 西里尔字母转写。
  *
- * Hy-MT3 输出的是现代标准拉丁乌兹别克语（如 "Assalomu alaykum, O'zbekiston"），
- * 而 Meta MMS 乌兹别克语语音模型基于西里尔乌兹别克语词表训练。
- * 若输入已经是西里尔字母，则原样保留。
+ * - 保留原有大小写，既可用于 Meta MMS 离线朗读预处理，也可直接用于界面拉丁/西里尔切换展示。
+ * - 处理常见双字符（sh/ch/ng/yo/ya/yu/ye/ts、o'/g'）及词首/元音后的 e -> э 规则。
+ * - 若输入已经是西里尔字母，则原样保留。
  */
 object UzbekTransliterator {
 
     private val APOSTROPHES = setOf('\'', '’', '‘', '`', 'ʼ', 'ʻ', '´')
+    private val VOWELS = setOf(
+        'a', 'e', 'i', 'o', 'u',
+        'а', 'е', 'ё', 'и', 'о', 'у', 'ў', 'э', 'ю', 'я'
+    )
 
     fun toCyrillic(input: String): String {
-        val text = input.lowercase()
-        val sb = StringBuilder(text.length)
+        val sb = StringBuilder(input.length)
         var i = 0
-        val n = text.length
+        val n = input.length
 
         while (i < n) {
-            val c = text[i]
-            val next = if (i + 1 < n) text[i + 1] else '\u0000'
+            val orig = input[i]
+            val c = orig.lowercaseChar()
+            val upper = orig.isUpperCase()
+            val nextOrig = if (i + 1 < n) input[i + 1] else '\u0000'
+            val next = nextOrig.lowercaseChar()
 
             // 带撇号的双字符：o' -> ў, g' -> ғ
             if ((c == 'o' || c == 'g') && next in APOSTROPHES) {
-                sb.append(if (c == 'o') 'ў' else 'ғ')
+                val mapped = if (c == 'o') 'ў' else 'ғ'
+                sb.append(if (upper) mapped.uppercaseChar() else mapped)
                 i += 2
                 continue
             }
 
             // 常见双字母组合
             if (i + 1 < n) {
-                val two = text.substring(i, i + 2)
+                val two = "$c$next"
                 val mapped = when (two) {
                     "sh" -> "ш"
                     "ch" -> "ч"
@@ -43,7 +50,14 @@ object UzbekTransliterator {
                     else -> null
                 }
                 if (mapped != null) {
-                    sb.append(mapped)
+                    val allUpper = upper && nextOrig.isUpperCase()
+                    sb.append(
+                        when {
+                            allUpper -> mapped.uppercase()
+                            upper -> mapped.replaceFirstChar { it.uppercaseChar() }
+                            else -> mapped
+                        }
+                    )
                     i += 2
                     continue
                 }
@@ -58,15 +72,16 @@ object UzbekTransliterator {
 
             // 词首或元音后的 e -> э，其余 e -> е
             if (c == 'e') {
-                val prev = if (i > 0) text[i - 1] else ' '
-                val atStart = !prev.isLetter()
-                sb.append(if (atStart) 'э' else 'е')
+                val prevOut = if (sb.isNotEmpty()) sb[sb.length - 1].lowercaseChar() else ' '
+                val useHardE = !prevOut.isLetter() || prevOut in VOWELS
+                val mapped = if (useHardE) 'э' else 'е'
+                sb.append(if (upper) mapped.uppercaseChar() else mapped)
                 i++
                 continue
             }
 
             // 单字母映射（已是西里尔字母或标点/空格/数字直接保留）
-            val ch = when (c) {
+            val mapped: Char? = when (c) {
                 'a' -> 'а'
                 'b' -> 'б'
                 'd' -> 'д'
@@ -92,9 +107,13 @@ object UzbekTransliterator {
                 'z' -> 'з'
                 'c' -> 'к'
                 'w' -> 'в'
-                else -> c
+                else -> null
             }
-            sb.append(ch)
+            if (mapped != null) {
+                sb.append(if (upper) mapped.uppercaseChar() else mapped)
+            } else {
+                sb.append(orig)
+            }
             i++
         }
         return sb.toString()

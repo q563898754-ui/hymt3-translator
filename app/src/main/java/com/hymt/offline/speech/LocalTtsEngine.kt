@@ -47,7 +47,7 @@ class LocalTtsEngine(private val modelManager: TtsModelManager) {
         stopPlayback()
 
         val preparedText = if (pack == TtsVoicePack.UZ) {
-            UzbekTransliterator.toCyrillic(clean)
+            UzbekTransliterator.toCyrillic(clean).lowercase()
         } else {
             clean
         }

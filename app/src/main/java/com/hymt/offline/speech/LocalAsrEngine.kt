@@ -11,13 +11,10 @@ import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 
 /**
- * 基于 sherpa-onnx 的本地离线语音识别引擎。
+ * 基于 sherpa-onnx 的本地离线语音识别引擎（单槽位加载，保护 8GB 内存设备）。
  *
- * 支持两种模型按需切换：
- * - [AsrModelType.SENSE_VOICE]：中/英/日/韩/粤极速识别，自带标点与语种自动检测
- * - [AsrModelType.WHISPER_BASE]：99 语种（含乌兹别克语 uz）离线识别
- *
- * 线程安全：所有加载、推理与释放均在同步锁内串行执行。
+ * - [AsrModelType.SENSE_VOICE]：始终以 `language = "auto"` 加载，覆盖中/英/日/韩/粤且切语种零重载。
+ * - [AsrModelType.WHISPER_BASE]：覆盖 99 语种（含乌兹别克语 `uz`），按目标语言精准解码。
  */
 class LocalAsrEngine(private val modelManager: AsrModelManager) {
 
@@ -113,14 +110,8 @@ class LocalAsrEngine(private val modelManager: AsrModelManager) {
     }
 
     private fun mapLanguage(type: AsrModelType, sourceLang: String): String = when (type) {
-        AsrModelType.SENSE_VOICE -> when (sourceLang) {
-            "zh", "zh-TR" -> "zh"
-            "en" -> "en"
-            "ja" -> "ja"
-            "ko" -> "ko"
-            "yue" -> "yue"
-            else -> "auto"
-        }
+        // SenseVoice 使用 auto 可在 zh/en/ja/ko/yue 间免重载切换，避免多轮对讲重复加载权重
+        AsrModelType.SENSE_VOICE -> "auto"
 
         AsrModelType.WHISPER_BASE -> when {
             sourceLang == Languages.AUTO -> ""
@@ -135,11 +126,15 @@ class LocalAsrEngine(private val modelManager: AsrModelManager) {
         }
     }
 
-    /** 清理可能残留的特殊标记（如 <|zh|>、<|NEUTRAL|> 等） */
     private fun cleanText(raw: String): String =
         raw.replace(SPECIAL_TOKEN_REGEX, "").trim()
 
     companion object {
         private val SPECIAL_TOKEN_REGEX = Regex("<\\|[^|]+\\|>")
+        private val SENSE_VOICE_LANGS = setOf("zh", "zh-TR", "en", "ja", "ko", "yue")
+
+        /** 判断某语言是否适合优先走极速 SenseVoice-Small */
+        fun prefersSenseVoice(langCode: String): Boolean =
+            langCode == Languages.AUTO || langCode in SENSE_VOICE_LANGS
     }
 }

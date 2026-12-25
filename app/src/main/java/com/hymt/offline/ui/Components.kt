@@ -1,6 +1,10 @@
 package com.hymt.offline.ui
 
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,10 +42,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hymt.offline.UiState
+import com.hymt.offline.VoicePhase
 import com.hymt.offline.data.Languages
 
-val PanelShape = RoundedCornerShape(22.dp)
-val ChipShape = RoundedCornerShape(14.dp)
+val PanelShape = RoundedCornerShape(20.dp)
+val WellShape = RoundedCornerShape(14.dp)
+val ChipShape = RoundedCornerShape(12.dp)
 
 @Composable
 fun Panel(
@@ -51,7 +57,7 @@ fun Panel(
     Column(
         modifier = modifier
             .clip(PanelShape)
-            .background(Brush.verticalGradient(listOf(PanelTop, Panel)))
+            .background(Panel)
             .border(1.dp, PanelStroke, PanelShape)
             .padding(16.dp),
         content = content
@@ -66,17 +72,51 @@ fun SectionLabel(text: String, trailing: String? = null) {
     ) {
         Text(
             text = text,
-            style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelSmall,
             color = TextDim
         )
         Spacer(Modifier.weight(1f))
         if (trailing != null) {
             Text(
                 text = trailing,
-                style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall,
                 color = TextFaint
             )
         }
+    }
+}
+
+/** OpenUI 语义状态胶囊（12% 语义底 + 亮色文字 + 状态圆点） */
+@Composable
+fun StatusPill(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+    showDot: Boolean = true
+) {
+    Row(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(color.copy(alpha = 0.14f))
+            .border(1.dp, color.copy(alpha = 0.30f), CircleShape)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (showDot) {
+            Box(
+                Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(color)
+            )
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            text = text,
+            color = color,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium
+        )
     }
 }
 
@@ -90,36 +130,41 @@ fun StatusDot(active: Boolean, modifier: Modifier = Modifier) {
     )
 }
 
-/** 轻量胶囊按钮：图标 + 文案 */
+/** 轻量胶囊按钮：图标 + 文案（户外可见 24% 描边） */
 @Composable
 fun ActionChip(
     icon: ImageVector,
     text: String,
     enabled: Boolean = true,
     accent: Boolean = false,
+    accentColor: Color = Mint,
     onClick: () -> Unit
 ) {
     val tint = when {
         !enabled -> TextFaint
-        accent -> Mint
+        accent -> accentColor
         else -> TextDim
     }
     Row(
         modifier = Modifier
             .clip(ChipShape)
-            .background(if (accent) Mint.copy(alpha = 0.10f) else Color.Transparent)
-            .border(1.dp, if (accent && enabled) Mint.copy(alpha = 0.35f) else PanelStroke, ChipShape)
+            .background(if (accent) accentColor.copy(alpha = 0.14f) else WellSunk)
+            .border(
+                1.dp,
+                if (accent && enabled) accentColor.copy(alpha = 0.42f) else BorderInteractive,
+                ChipShape
+            )
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 11.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(icon, contentDescription = text, tint = tint, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(6.dp))
+        Icon(icon, contentDescription = text, tint = tint, modifier = Modifier.size(15.dp))
+        Spacer(Modifier.width(5.dp))
         Text(text = text, color = tint, fontSize = 12.sp, fontWeight = FontWeight.Medium)
     }
 }
 
-/** 主操作按钮：大面积渐变 + 外发光 */
+/** 主操作按钮 */
 @Composable
 fun PrimaryAction(
     text: String,
@@ -128,24 +173,24 @@ fun PrimaryAction(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(16.dp)
     val brush = if (enabled) {
-        Brush.horizontalGradient(listOf(Mint, Color(0xFF3FC7AE)))
+        Brush.horizontalGradient(listOf(Mint, MintDeep))
     } else {
-        Brush.horizontalGradient(listOf(Color(0xFF1B2A32), Color(0xFF16222A)))
+        Brush.horizontalGradient(listOf(PanelTop, Panel))
     }
     Box(
         modifier = modifier
             .shadow(
-                elevation = if (enabled) 22.dp else 0.dp,
+                elevation = if (enabled) 16.dp else 0.dp,
                 shape = shape,
-                ambientColor = Mint.copy(alpha = 0.45f),
-                spotColor = Mint.copy(alpha = 0.45f)
+                ambientColor = Mint.copy(alpha = 0.35f),
+                spotColor = Mint.copy(alpha = 0.35f)
             )
             .clip(shape)
             .background(brush)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 22.dp, vertical = 16.dp),
+            .padding(horizontal = 22.dp, vertical = 15.dp),
         contentAlignment = Alignment.Center
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -154,31 +199,28 @@ fun PrimaryAction(
                 color = if (enabled) Color(0xFF032018) else TextFaint,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
-                letterSpacing = 1.sp
+                letterSpacing = 0.8.sp
             )
             if (busy) {
                 Spacer(Modifier.width(10.dp))
-                BusyDots()
+                BusyDots(color = Color(0xFF032018))
             }
         }
     }
 }
 
-/** 三个呼吸的点，表示正在推理 */
+/** 三个呼吸的点：默认用亮薄荷绿，确保在暗色 Panel 上清晰可见 */
 @Composable
-fun BusyDots() {
-    val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "busy")
-    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+fun BusyDots(color: Color = Mint) {
+    val transition = rememberInfiniteTransition(label = "busy")
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         repeat(3) { index ->
             val alpha by transition.animateFloat(
-                initialValue = 0.2f,
+                initialValue = 0.25f,
                 targetValue = 1f,
-                animationSpec = androidx.compose.animation.core.infiniteRepeatable(
-                    animation = androidx.compose.animation.core.tween(
-                        durationMillis = 700,
-                        delayMillis = index * 140
-                    ),
-                    repeatMode = androidx.compose.animation.core.RepeatMode.Reverse
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 650, delayMillis = index * 130),
+                    repeatMode = RepeatMode.Reverse
                 ),
                 label = "dot$index"
             )
@@ -186,7 +228,7 @@ fun BusyDots() {
                 Modifier
                     .size(5.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF032018).copy(alpha = alpha))
+                    .background(color.copy(alpha = alpha))
             )
         }
     }
@@ -200,21 +242,29 @@ fun ThinProgress(fraction: Float, modifier: Modifier = Modifier) {
             .fillMaxWidth()
             .height(6.dp)
             .clip(CircleShape)
-            .background(Color(0xFF1A242C))
+            .background(WellSunk)
     ) {
         Box(
             Modifier
                 .fillMaxWidth(fraction.coerceIn(0f, 1f))
                 .height(6.dp)
                 .clip(CircleShape)
-                .background(Brush.horizontalGradient(listOf(Mint, Amber)))
+                .background(Brush.horizontalGradient(listOf(Mint, Sky)))
         )
     }
 }
 
-/** 顶部品牌栏，右侧状态胶囊可进入设置 */
+/** 顶部品牌栏，右侧语义状态胶囊可进入设置 */
 @Composable
 fun AppHeader(state: UiState, onOpenSettings: () -> Unit) {
+    val (statusLabel, statusColor) = when {
+        state.voicePhase == VoicePhase.LISTENING || state.listening -> "聆听中" to Mint
+        state.voicePhase == VoicePhase.TRANSCRIBING || state.transcribing -> "识别中" to Amber
+        state.voicePhase == VoicePhase.TRANSLATING || state.translating -> "翻译中" to Sky
+        state.voicePhase == VoicePhase.SPEAKING || state.speaking -> "朗读中" to Mint
+        else -> "离线就绪" to Mint
+    }
+
     Row(verticalAlignment = Alignment.CenterVertically) {
         GridMark(24)
         Spacer(Modifier.width(10.dp))
@@ -224,45 +274,49 @@ fun AppHeader(state: UiState, onOpenSettings: () -> Unit) {
                 color = TextMain,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
-                letterSpacing = 2.5.sp
+                letterSpacing = 2.sp
             )
             Text(
-                text = "离线翻译 · Hy-MT3",
+                text = "全离线翻译 · Hy-MT3",
                 color = TextFaint,
-                fontSize = 10.sp,
-                letterSpacing = 1.sp
+                fontSize = 10.sp
             )
         }
         Spacer(Modifier.weight(1f))
         Row(
             Modifier
-                .clip(ChipShape)
-                .background(Panel)
-                .border(1.dp, PanelStroke, ChipShape)
+                .clip(CircleShape)
+                .background(statusColor.copy(alpha = 0.12f))
+                .border(1.dp, statusColor.copy(alpha = 0.30f), CircleShape)
                 .clickable(onClick = onOpenSettings)
-                .padding(horizontal = 10.dp, vertical = 7.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            StatusDot(active = !state.translating)
+            Box(
+                Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(statusColor)
+            )
             Spacer(Modifier.width(6.dp))
             Text(
-                text = if (state.translating) "推理中" else "已就绪",
-                color = TextDim,
-                fontSize = 10.sp,
-                letterSpacing = 0.5.sp
+                text = statusLabel,
+                color = statusColor,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
             )
             Spacer(Modifier.width(6.dp))
             Icon(
                 Icons.Filled.Settings,
                 contentDescription = "设置",
-                tint = TextFaint,
-                modifier = Modifier.size(13.dp)
+                tint = TextDim,
+                modifier = Modifier.size(14.dp)
             )
         }
     }
 }
 
-/** 原文 / 译文语言选择条 */
+/** 原文 / 译文语言选择条（W3C Open UI <selectedcontent> 槽位规范） */
 @Composable
 fun LanguageSelectorRow(
     state: UiState,
@@ -274,16 +328,17 @@ fun LanguageSelectorRow(
         LangButton(
             label = "原文",
             value = Languages.displayName(state.sourceLang),
+            accentColor = Mint,
             modifier = Modifier.weight(1f),
             onClick = onPickSource
         )
         Spacer(Modifier.width(8.dp))
         Box(
             Modifier
-                .size(42.dp)
+                .size(44.dp)
                 .clip(CircleShape)
                 .background(Panel)
-                .border(1.dp, PanelStroke, CircleShape)
+                .border(1.dp, BorderInteractive, CircleShape)
                 .clickable(onClick = onSwap),
             contentAlignment = Alignment.Center
         ) {
@@ -298,6 +353,7 @@ fun LanguageSelectorRow(
         LangButton(
             label = "译文",
             value = Languages.displayName(state.targetLang),
+            accentColor = Sky,
             modifier = Modifier.weight(1f),
             onClick = onPickTarget
         )
@@ -308,19 +364,29 @@ fun LanguageSelectorRow(
 fun LangButton(
     label: String,
     value: String,
+    accentColor: Color = Mint,
     modifier: Modifier,
     onClick: () -> Unit
 ) {
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(16.dp)
     Column(
         modifier
             .clip(shape)
             .background(Panel)
-            .border(1.dp, PanelStroke, shape)
+            .border(1.dp, BorderInteractive, shape)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
-        Text(text = label, color = TextFaint, fontSize = 10.sp, letterSpacing = 1.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(accentColor)
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(text = label, color = TextDim, fontSize = 10.sp)
+        }
         Spacer(Modifier.height(3.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -336,7 +402,7 @@ fun LangButton(
             Icon(
                 Icons.Filled.KeyboardArrowDown,
                 contentDescription = null,
-                tint = TextFaint,
+                tint = TextDim,
                 modifier = Modifier.size(16.dp)
             )
         }

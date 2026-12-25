@@ -7,8 +7,10 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -62,8 +64,8 @@ import com.hymt.offline.ui.HyMtTheme
 import com.hymt.offline.ui.LanguageSheet
 import com.hymt.offline.ui.Mint
 import com.hymt.offline.ui.ModelSetupScreen
+import com.hymt.offline.ui.Panel
 import com.hymt.offline.ui.PanelStroke
-import com.hymt.offline.ui.PanelTop
 import com.hymt.offline.ui.SettingsScreen
 import com.hymt.offline.ui.TextFaint
 import com.hymt.offline.ui.TranslateScreen
@@ -76,23 +78,55 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (intent?.action == Intent.ACTION_SEND && intent?.type == "text/plain") {
-            intent?.getStringExtra(Intent.EXTRA_TEXT)?.let { vm.setSharedText(it) }
-        }
+        handleShareIntent(intent)
         setContent {
             HyMtTheme {
-                RootScreen(vm)
+                RootScreen(vm, this)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        vm.onTrimMemory(level)
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            intent.getStringExtra(Intent.EXTRA_TEXT)?.let { vm.setSharedText(it) }
         }
     }
 }
 
 @Composable
-private fun RootScreen(vm: AppViewModel) {
+private fun RootScreen(vm: AppViewModel, activity: ComponentActivity) {
     val state by vm.state.collectAsState()
     val context = LocalContext.current
     var tab by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
+
+    // 设置页按系统返回键返回主界面，不直接退出 App
+    BackHandler(enabled = showSettings) {
+        showSettings = false
+    }
+
+    // 语音对讲进行期间保持屏幕常亮，防止手机锁屏打断对话
+    val keepScreenOn = state.voicePhase != VoicePhase.IDLE || state.listening || state.speaking
+    DisposableEffect(keepScreenOn) {
+        if (keepScreenOn) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -100,11 +134,11 @@ private fun RootScreen(vm: AppViewModel) {
         if (uri != null) vm.importModel(uri)
     }
 
-    var pendingMicStart by remember { mutableStateOf(false) }
+    var pendingTextMicStart by remember { mutableStateOf(false) }
+    var pendingVoiceSide by remember { mutableStateOf<SpeakerSide?>(null) }
     var showPermDialog by remember { mutableStateOf(false) }
     var micGranted by remember { mutableStateOf(hasMic(context)) }
 
-    // 从系统设置返回时重新读取权限，避免界面停在旧状态
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -121,31 +155,45 @@ private fun RootScreen(vm: AppViewModel) {
     ) { granted: Boolean ->
         micGranted = granted
         if (granted) {
-            if (pendingMicStart) {
-                pendingMicStart = false
+            val side = pendingVoiceSide
+            if (side != null) {
+                pendingVoiceSide = null
+                vm.toggleVoiceTurn(side)
+            } else if (pendingTextMicStart) {
+                pendingTextMicStart = false
                 val locale = Languages.of(state.sourceLang)?.localeTag ?: "zh-CN"
                 vm.toggleListening(locale)
             }
         } else {
-            pendingMicStart = false
+            pendingTextMicStart = false
+            pendingVoiceSide = null
             showPermDialog = true
         }
     }
 
-    val onMic: () -> Unit = {
+    val onTextMic: () -> Unit = {
         val locale = Languages.of(state.sourceLang)?.localeTag ?: "zh-CN"
         if (micGranted) {
             vm.toggleListening(locale)
         } else {
-            pendingMicStart = true
+            pendingTextMicStart = true
             micLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
-    // 切到对讲页时主动要一次权限，避免用户点下去才发现没授权
+    val onVoiceTurn: (SpeakerSide) -> Unit = { side ->
+        if (micGranted) {
+            vm.toggleVoiceTurn(side)
+        } else {
+            pendingVoiceSide = side
+            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     LaunchedEffect(tab) {
         if (tab == 1 && !hasMic(context)) {
-            pendingMicStart = false
+            pendingTextMicStart = false
+            pendingVoiceSide = null
             micLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -169,10 +217,7 @@ private fun RootScreen(vm: AppViewModel) {
                 )
             },
             confirmButton = {
-                TextButton(onClick = {
-                    vm.downloadTtsPack(missingTtsPack)
-                    showSettings = true
-                }) {
+                TextButton(onClick = { vm.downloadTtsPack(missingTtsPack) }) {
                     Text("立即下载")
                 }
             },
@@ -224,7 +269,7 @@ private fun RootScreen(vm: AppViewModel) {
             text = {
                 Column {
                     Text(
-                        "内置 sherpa-onnx 离线识别直接读取麦克风，不依赖手机系统语音服务。首次下载一次即可全程离线使用："
+                        "内置 sherpa-onnx 离线识别直接读取麦克风，不依赖手机系统语音服务。两个模型都安装后将按语种自动调度："
                     )
                     Spacer(Modifier.height(10.dp))
                     Text(
@@ -240,19 +285,13 @@ private fun RootScreen(vm: AppViewModel) {
                         text = "下载 Whisper Base（含乌兹别克语）",
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier
-                            .clickable {
-                                vm.downloadAsrModel(AsrModelType.WHISPER_BASE)
-                                showSettings = true
-                            }
+                            .clickable { vm.downloadAsrModel(AsrModelType.WHISPER_BASE) }
                             .padding(top = 12.dp)
                     )
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    vm.downloadAsrModel(AsrModelType.SENSE_VOICE)
-                    showSettings = true
-                }) {
+                TextButton(onClick = { vm.downloadAsrModel(AsrModelType.SENSE_VOICE) }) {
                     Text("下载 SenseVoice（推荐）")
                 }
             },
@@ -269,7 +308,7 @@ private fun RootScreen(vm: AppViewModel) {
             onDismissRequest = { showPermDialog = false },
             title = { Text("需要麦克风权限") },
             text = {
-                Text("语音输入必须使用麦克风。如果系统设置里已经允许，仍然提示无权限，通常是小米的隐私保护（空白通行证）在拦截，需要在权限设置里改为「允许」。")
+                Text("语音输入必须使用麦克风。如果系统设置里已经允许，仍然提示无权限，通常是隐私保护（空白通行证）在拦截，需要在权限设置里改为「允许」。")
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -294,6 +333,7 @@ private fun RootScreen(vm: AppViewModel) {
                     status = state.modelStatus,
                     freeSpaceGb = state.freeSpaceGb,
                     onDownload = vm::downloadModel,
+                    onCancelDownload = vm::cancelModelPrepare,
                     onImport = { importLauncher.launch(arrayOf("*/*")) },
                     onDelete = vm::deleteModel,
                     onClose = null
@@ -326,6 +366,7 @@ private fun RootScreen(vm: AppViewModel) {
             }
 
             else -> {
+                val (mineLang, partnerLang) = vm.voicePairLanguages()
                 Column(Modifier.fillMaxSize()) {
                     Box(Modifier.weight(1f)) {
                         if (tab == 0) {
@@ -337,8 +378,9 @@ private fun RootScreen(vm: AppViewModel) {
                                 onSwap = vm::swapLanguages,
                                 onPickSource = { vm.openPicker(PickerTarget.SOURCE) },
                                 onPickTarget = { vm.openPicker(PickerTarget.TARGET) },
-                                onMic = onMic,
+                                onMic = onTextMic,
                                 onSpeak = vm::speakOutput,
+                                onStopSpeak = vm::stopSpeaking,
                                 onToggleAutoSpeak = vm::toggleAutoSpeak,
                                 onClear = vm::clearSource,
                                 onOpenSettings = { showSettings = true }
@@ -346,12 +388,23 @@ private fun RootScreen(vm: AppViewModel) {
                         } else {
                             VoiceScreen(
                                 state = state,
+                                mineLangCode = mineLang,
+                                partnerLangCode = partnerLang,
                                 micGranted = micGranted,
-                                onMic = onMic,
+                                consumePeakRms = vm::consumeMicPeakRms,
+                                onVoiceTurn = onVoiceTurn,
+                                onRequestMicPermission = {
+                                    micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                },
+                                onStopSpeaking = vm::stopSpeaking,
+                                onReplayTurn = vm::replayTurn,
+                                onToggleCyrillic = vm::toggleTurnCyrillic,
+                                onClearTurns = vm::clearVoiceTurns,
+                                onCancelAsrDownload = vm::cancelAsrDownload,
+                                onCancelTtsDownload = vm::cancelTtsDownload,
                                 onSwap = vm::swapLanguages,
                                 onPickSource = { vm.openPicker(PickerTarget.SOURCE) },
                                 onPickTarget = { vm.openPicker(PickerTarget.TARGET) },
-                                onSpeak = vm::speakOutput,
                                 onOpenSettings = { showSettings = true }
                             )
                         }
@@ -379,7 +432,7 @@ private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .background(PanelTop)
+            .background(Panel)
     ) {
         Box(
             Modifier
@@ -387,11 +440,12 @@ private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
                 .height(1.dp)
                 .background(PanelStroke)
         )
+        // 先应用 navigationBarsPadding 再设固定高度，避免三键导航手机上标签被压扁
         Row(
             Modifier
                 .fillMaxWidth()
-                .height(62.dp)
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .height(60.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             BottomTab("文本", Icons.Filled.Translate, selected == 0) { onSelect(0) }
@@ -419,21 +473,17 @@ private fun RowScope.BottomTab(
             icon,
             contentDescription = label,
             tint = if (selected) Mint else TextFaint,
-            modifier = Modifier.size(20.dp)
+            modifier = Modifier.size(21.dp)
         )
         Spacer(Modifier.height(3.dp))
         Text(
             text = label,
             color = if (selected) Mint else TextFaint,
-            fontSize = 10.sp
+            fontSize = 11.sp
         )
     }
 }
 
-/**
- * 打开系统「文字转语音」设置。
- * 各厂商 ROM 的入口不一致，按优先级逐个尝试，全部失败再退回应用设置页。
- */
 private fun openTtsSettings(context: Context) {
     val candidates = listOf(
         Intent("com.android.settings.TTS_SETTINGS"),
@@ -458,7 +508,6 @@ private fun hasMic(context: Context): Boolean =
         context, Manifest.permission.RECORD_AUDIO
     ) == PackageManager.PERMISSION_GRANTED
 
-/** 查询系统注册的服务包名，用于诊断 */
 private fun queryServices(context: Context, action: String): List<String> =
     runCatching {
         context.packageManager.queryIntentServices(Intent(action), 0)

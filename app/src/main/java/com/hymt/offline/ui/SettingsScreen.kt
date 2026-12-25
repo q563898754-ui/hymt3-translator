@@ -22,13 +22,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +72,29 @@ fun SettingsScreen(
     ttsEngines: List<String>,
     onOpenAppSettings: () -> Unit
 ) {
+    var pendingConfirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+
+    pendingConfirm?.let { (desc, action) ->
+        AlertDialog(
+            onDismissRequest = { pendingConfirm = null },
+            title = { Text("确认删除") },
+            text = { Text(desc) },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingConfirm = null
+                    action()
+                }) {
+                    Text("确认删除", color = Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingConfirm = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
     Column(
         Modifier
             .fillMaxSize()
@@ -148,7 +177,11 @@ fun SettingsScreen(
                         anyDownloading = state.ttsDownload != null,
                         onDownload = { onDownloadTtsPack(pack) },
                         onCancel = onCancelTtsDownload,
-                        onDelete = { onDeleteTtsPack(pack) }
+                        onDelete = {
+                            pendingConfirm = "确定删除离线语音包「${pack.title}」吗？删除后需重新下载才能离线朗读。" to {
+                                onDeleteTtsPack(pack)
+                            }
+                        }
                     )
                 }
             }
@@ -166,7 +199,7 @@ fun SettingsScreen(
                         )
                         Spacer(Modifier.height(3.dp))
                         Text(
-                            text = "直接录音并在本地识别，不依赖手机系统语音服务",
+                            text = "直接录音本地识别；两个模型都下载后将按说话语种自动路由，无需手动切换",
                             color = TextFaint,
                             fontSize = 11.sp
                         )
@@ -193,7 +226,11 @@ fun SettingsScreen(
                         anyDownloading = state.asrDownload != null,
                         onSelect = { onSelectAsrModel(type) },
                         onCancel = onCancelAsrDownload,
-                        onDelete = { onDeleteAsrModel(type) }
+                        onDelete = {
+                            pendingConfirm = "确定删除本地语音识别模型「${type.title}」吗？" to {
+                                onDeleteAsrModel(type)
+                            }
+                        }
                     )
                 }
             }
@@ -233,7 +270,9 @@ fun SettingsScreen(
                     fontSize = 12.sp,
                     modifier = Modifier
                         .clip(ChipShape)
-                        .clickable(onClick = onDeleteModel)
+                        .clickable {
+                            pendingConfirm = "确定删除 1.35 GB 的 Hy-MT3 翻译模型吗？删除后需重新下载才能翻译。" to onDeleteModel
+                        }
                         .padding(vertical = 6.dp, horizontal = 2.dp)
                 )
             }
@@ -256,7 +295,9 @@ fun SettingsScreen(
                             fontSize = 11.sp,
                             modifier = Modifier
                                 .clip(ChipShape)
-                                .clickable(onClick = onClearHistory)
+                                .clickable {
+                                    pendingConfirm = "确定清空全部翻译记录吗？" to onClearHistory
+                                }
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }

@@ -9,16 +9,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.sqrt
 
 /**
  * 基于 Android 原生 AudioRecord 的 16kHz 单声道 PCM 录音器。
  *
- * 直接采集麦克风音频喂给本地 sherpa-onnx 识别引擎，彻底绕开各厂商 ROM
- * 对系统 SpeechRecognizer / RecognitionService 的限制。
- *
- * 支持能量门限自动判停：检测到人声后若连续静音超过 [SILENCE_STOP_MS]，
- * 自动结束录音并把采样交给上层识别；用户也可以随时手动点击停止。
+ * - 直接采集麦克风音频喂给本地 sherpa-onnx 识别引擎，彻底绕开各厂商 ROM
+ *   对系统 SpeechRecognizer / RecognitionService 的限制。
+ * - 使用 [AtomicInteger] CAS 峰值保持桥接实时 RMS 给 60fps 声波层，零对象分配且不丢爆破音峰值。
+ * - 内置全零音频流检测（拦截小米「空白通行证」等隐私保护静默返回全 0 样本的情况）。
  */
 class AudioRecorder {
 
@@ -27,17 +27,15 @@ class AudioRecorder {
     @Volatile
     private var stopRequested = false
 
+    /** 跨线程零装箱 RMS 峰值寄存器（Float.toRawBits），供 UI Draw 阶段每帧消费 */
+    private val peakRmsBits = AtomicInteger(0)
+
     val isRecording: Boolean
         get() = recordJob?.isActive == true
 
-    /**
-     * 开始录音。
-     * @param scope 用于承载后台录音协程的 Scope
-     * @param autoStopOnSilence 是否在说完停顿后自动结束录音
-     * @param onProgress 录音进度回调（已录秒数，当前是否检测到人声）
-     * @param onFinished 录音完成回调，返回 16kHz 归一化 FloatArray（-1f..1f）
-     * @param onError 启动或录音失败回调
-     */
+    /** 消费并清零本帧累计的最大归一化 RMS（0f..1f） */
+    fun consumePeakRms(): Float = Float.fromBits(peakRmsBits.getAndSet(0))
+
     @SuppressLint("MissingPermission")
     fun start(
         scope: CoroutineScope,
@@ -48,6 +46,7 @@ class AudioRecorder {
     ) {
         if (isRecording) return
         stopRequested = false
+        peakRmsBits.set(0)
 
         recordJob = scope.launch(Dispatchers.IO) {
             val minBuf = AudioRecord.getMinBufferSize(
@@ -59,7 +58,7 @@ class AudioRecorder {
                 onError("当前设备不支持 16kHz 录音")
                 return@launch
             }
-            val bufferSize = maxOf(minBuf * 2, SAMPLE_RATE / 2 * 2) // 至少 0.5 秒缓冲
+            val bufferSize = maxOf(minBuf * 2, SAMPLE_RATE / 2 * 2)
             val recorder = createRecorder(bufferSize)
             if (recorder == null) {
                 onError("无法打开麦克风，请检查系统录音权限是否被隐私保护拦截")
@@ -73,6 +72,7 @@ class AudioRecorder {
             var silenceMs = 0L
             var totalMs = 0L
             var lastEmitMs = 0L
+            var sawNonZeroSample = false
 
             try {
                 recorder.startRecording()
@@ -91,13 +91,25 @@ class AudioRecorder {
 
                     var sumSq = 0.0
                     for (i in 0 until read) {
-                        val f = readBuf[i] / 32768.0f
+                        val raw = readBuf[i]
+                        if (raw != 0.toShort()) sawNonZeroSample = true
+                        val f = raw / 32768.0f
                         samples.add(f)
                         sumSq += f * f
                     }
-                    val rms = sqrt(sumSq / read)
+                    val rms = sqrt(sumSq / read).toFloat()
+                    // 归一化到 0..1 供声波可视化（正常人声 RMS 约 0.02..0.25）
+                    val normalized = (rms / 0.22f).coerceIn(0f, 1f)
+                    publishPeakRms(normalized)
+
                     val chunkMs = (read * 1000L) / SAMPLE_RATE
                     totalMs += chunkMs
+
+                    // 全零音频流保护：持续 1.5s 全部是绝对 0，多为系统隐私「空白通行证」拦截
+                    if (!sawNonZeroSample && totalMs >= ZERO_STREAM_GUARD_MS) {
+                        onError("麦克风返回静音空流，请检查系统权限中是否开启了「空白通行证/录音拦截」")
+                        return@launch
+                    }
 
                     val speaking = rms >= SPEECH_RMS_THRESHOLD
                     if (speaking) {
@@ -123,6 +135,7 @@ class AudioRecorder {
                 onError("录音异常：${e.message ?: "未知错误"}")
                 return@launch
             } finally {
+                peakRmsBits.set(0)
                 runCatching {
                     if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                         recorder.stop()
@@ -141,16 +154,24 @@ class AudioRecorder {
         }
     }
 
-    /** 请求正常停止录音并触发识别 */
     fun stop() {
         stopRequested = true
     }
 
-    /** 立即取消录音且不触发识别 */
     fun cancel() {
         stopRequested = true
+        peakRmsBits.set(0)
         recordJob?.cancel()
         recordJob = null
+    }
+
+    private fun publishPeakRms(value: Float) {
+        while (true) {
+            val prevBits = peakRmsBits.get()
+            val prev = Float.fromBits(prevBits)
+            if (value <= prev) return
+            if (peakRmsBits.compareAndSet(prevBits, value.toRawBits())) return
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -179,7 +200,6 @@ class AudioRecorder {
         return null
     }
 
-    /** 轻量动态浮点数组，避免 List<Float> 装箱带来的 GC 压力 */
     private class FloatArrayList(initialCapacity: Int) {
         private var data = FloatArray(initialCapacity)
         var size = 0
@@ -197,10 +217,11 @@ class AudioRecorder {
 
     companion object {
         const val SAMPLE_RATE = 16000
-        private const val CHUNK_SAMPLES = 1600 // 100ms
-        private const val MAX_SAMPLES = SAMPLE_RATE * 30 // 单次最多 30 秒
-        private const val SPEECH_RMS_THRESHOLD = 0.015
+        private const val CHUNK_SAMPLES = 640 // 40ms (~25Hz RMS 更新，声波更跟手)
+        private const val MAX_SAMPLES = SAMPLE_RATE * 30
+        private const val SPEECH_RMS_THRESHOLD = 0.015f
         private const val MIN_SPEECH_MS = 300L
         private const val SILENCE_STOP_MS = 1800L
+        private const val ZERO_STREAM_GUARD_MS = 1500L
     }
 }

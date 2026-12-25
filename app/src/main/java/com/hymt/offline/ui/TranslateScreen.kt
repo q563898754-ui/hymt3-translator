@@ -16,9 +16,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
@@ -27,6 +26,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Icon
@@ -57,6 +57,7 @@ fun TranslateScreen(
     onPickTarget: () -> Unit,
     onMic: () -> Unit,
     onSpeak: () -> Unit,
+    onStopSpeak: () -> Unit,
     onToggleAutoSpeak: () -> Unit,
     onClear: () -> Unit,
     onOpenSettings: () -> Unit
@@ -76,7 +77,7 @@ fun TranslateScreen(
         Column(
             Modifier
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .statusBarsPadding()
                 .padding(horizontal = if (wide) 26.dp else 14.dp, vertical = 10.dp)
         ) {
             AppHeader(state, onOpenSettings)
@@ -112,6 +113,7 @@ fun TranslateScreen(
                             }
                         },
                         onSpeak = onSpeak,
+                        onStopSpeak = onStopSpeak,
                         onToggleAutoSpeak = onToggleAutoSpeak
                     )
                 }
@@ -157,6 +159,7 @@ fun TranslateScreen(
                             }
                         },
                         onSpeak = onSpeak,
+                        onStopSpeak = onStopSpeak,
                         onToggleAutoSpeak = onToggleAutoSpeak
                     )
                 }
@@ -246,6 +249,7 @@ private fun ResultPanel(
     modifier: Modifier,
     onCopy: () -> Unit,
     onSpeak: () -> Unit,
+    onStopSpeak: () -> Unit,
     onToggleAutoSpeak: () -> Unit
 ) {
     val scroll = rememberScrollState()
@@ -285,10 +289,12 @@ private fun ResultPanel(
                 onClick = onCopy
             )
             ActionChip(
-                icon = Icons.Filled.VolumeUp,
-                text = "朗读",
-                enabled = state.output.isNotEmpty(),
-                onClick = onSpeak
+                icon = if (state.speaking) Icons.Filled.Stop else Icons.Filled.VolumeUp,
+                text = if (state.speaking) "停止" else "朗读",
+                accent = state.speaking,
+                accentColor = if (state.speaking) Danger else Mint,
+                enabled = state.speaking || state.output.isNotEmpty(),
+                onClick = if (state.speaking) onStopSpeak else onSpeak
             )
             ActionChip(
                 icon = if (state.autoSpeak) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff,
