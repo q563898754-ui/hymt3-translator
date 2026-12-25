@@ -14,6 +14,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -54,13 +55,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hymt.offline.UiState
@@ -237,9 +245,65 @@ fun StatusDot(active: Boolean, modifier: Modifier = Modifier) {
 }
 
 /**
- * 顶部单行「融合语言灵动岛」：
- * 把旧版笨重的两层头部合二为一，释放顶部空间；
- * 点击中间对调按钮时触发 180° 弹簧旋转 + 左右语言 Cinetic `exchange()` 错位滑入滑出。
+ * ZRC 翻译 2.5D 液态玻璃定制 Logo：
+ * 暗色圆角宝石底 + 顶部曲面反光 + 翡翠绿/极光蓝双声波交汇弧（象征双语即时互通）。
+ */
+@Composable
+fun ZrcBrandLogo(size: Dp = 32.dp) {
+    val shape = RoundedCornerShape(size * 0.30f)
+    Box(
+        modifier = Modifier
+            .size(size)
+            .tactile25DSurface(
+                shape = shape,
+                accentGlow = Mint,
+                elevation = 8.dp,
+                topColor = Color(0xE6222836),
+                bottomColor = Color(0xF00F131B)
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(Modifier.fillMaxSize().padding(size * 0.16f)) {
+            val w = this.size.width
+            val h = this.size.height
+            val strokePx = (w * 0.14f).coerceAtLeast(1.8.dp.toPx())
+
+            // 上方翡翠绿流动声波弧（己方语言）
+            val topArc = Path().apply {
+                moveTo(w * 0.10f, h * 0.38f)
+                cubicTo(w * 0.32f, h * 0.08f, w * 0.68f, h * 0.62f, w * 0.90f, h * 0.32f)
+            }
+            drawPath(
+                path = topArc,
+                brush = Brush.horizontalGradient(listOf(Mint, Color(0xFF6EE7B7))),
+                style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+
+            // 下方极光蓝交汇声波弧（对方语言）
+            val bottomArc = Path().apply {
+                moveTo(w * 0.10f, h * 0.68f)
+                cubicTo(w * 0.32f, h * 0.38f, w * 0.68f, h * 0.92f, w * 0.90f, h * 0.62f)
+            }
+            drawPath(
+                path = bottomArc,
+                brush = Brush.horizontalGradient(listOf(Sky, Color(0xFF93C5FD))),
+                style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+
+            // 中心微光节点
+            drawCircle(
+                color = Color.White.copy(alpha = 0.90f),
+                radius = w * 0.07f,
+                center = Offset(w * 0.50f, h * 0.50f)
+            )
+        }
+    }
+}
+
+/**
+ * 顶部品牌栏 + 2.5D 液态玻璃「融合语言灵动岛」：
+ * - 第一行：定制 2.5D ZRC Logo +「ZRC 翻译」+ 实时离线状态胶囊 + 圆形液态玻璃设置键
+ * - 第二行：全宽 2.5D 液态玻璃语言切换岛（180° 弹簧旋转对调 + Cinetic 错位滑入）
  */
 @Composable
 fun UnifiedTopIsland(
@@ -256,28 +320,68 @@ fun UnifiedTopIsland(
         label = "swap-rot"
     )
 
+    val (statusLabel, rawStatusColor) = when {
+        state.voicePhase == VoicePhase.LISTENING || state.listening -> "聆听中" to Mint
+        state.voicePhase == VoicePhase.TRANSCRIBING || state.transcribing -> "识别中" to Amber
+        state.voicePhase == VoicePhase.TRANSLATING || state.translating -> "翻译中" to Sky
+        state.voicePhase == VoicePhase.SPEAKING || state.speaking -> "朗读中" to Mint
+        else -> "离线就绪" to Mint
+    }
     val statusColor by animateColorAsState(
-        targetValue = when {
-            state.voicePhase == VoicePhase.LISTENING || state.listening -> Mint
-            state.voicePhase == VoicePhase.TRANSCRIBING || state.transcribing -> Amber
-            state.voicePhase == VoicePhase.TRANSLATING || state.translating -> Sky
-            state.voicePhase == VoicePhase.SPEAKING || state.speaking -> Mint
-            else -> Mint
-        },
+        targetValue = rawStatusColor,
         animationSpec = tween(300),
         label = "island-dot"
     )
 
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 2.5D 融合语言药丸
+        // 第一行：精致品牌顶栏
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ZrcBrandLogo(size = 34.dp)
+            Spacer(Modifier.width(10.dp))
+            Column {
+                Text(
+                    text = "ZRC 翻译",
+                    color = TextMain,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.6.sp
+                )
+                Text(
+                    text = "Hy-MT3 · 全离线双语引擎",
+                    color = TextFaint,
+                    fontSize = 10.sp
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            StatusPill(text = statusLabel, color = statusColor)
+            Spacer(Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .tactile25DSurface(shape = CircleShape, elevation = 10.dp)
+                    .clickable(onClick = onOpenSettings),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.Settings,
+                    contentDescription = "设置",
+                    tint = TextDim,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // 第二行：2.5D 液态玻璃语言切换灵动岛
         Row(
             modifier = Modifier
-                .weight(1f)
-                .height(48.dp)
+                .fillMaxWidth()
+                .height(46.dp)
                 .tactile25DSurface(shape = CircleShape, elevation = 14.dp)
                 .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -297,7 +401,7 @@ fun UnifiedTopIsland(
                     Modifier
                         .size(6.dp)
                         .clip(CircleShape)
-                        .background(statusColor)
+                        .background(Mint)
                 )
                 Spacer(Modifier.width(7.dp))
                 AnimatedContent(
@@ -392,22 +496,6 @@ fun UnifiedTopIsland(
                     modifier = Modifier.size(15.dp)
                 )
             }
-        }
-
-        // 2.5D 圆形设置键
-        Box(
-            modifier = Modifier
-                .size(48.dp)
-                .tactile25DSurface(shape = CircleShape, elevation = 14.dp)
-                .clickable(onClick = onOpenSettings),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                Icons.Filled.Settings,
-                contentDescription = "设置",
-                tint = TextDim,
-                modifier = Modifier.size(20.dp)
-            )
         }
     }
 }

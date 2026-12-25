@@ -715,7 +715,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         activeSpeakerSide = null,
                         partial = "",
                         voiceLiveOutput = "",
-                        voiceTurns = (listOf(turn) + it.voiceTurns).take(40)
+                        // 按时间正序追加，最新一条永远在最下方（符合聊天界面习惯）
+                        voiceTurns = (it.voiceTurns + turn).takeLast(40)
                     )
                 }
                 recordHistory(srcLang, tgtLang, recognizedText, outText)

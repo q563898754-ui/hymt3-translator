@@ -95,35 +95,42 @@ fun SettingsScreen(
         )
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(Bg, BgGlow, Bg)))
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-    ) {
-        Row(
+    Box(Modifier.fillMaxSize()) {
+        AmbientAuroraBackdrop(
+            accentColor = Mint,
+            intensity = 0.14f,
+            modifier = Modifier.fillMaxSize()
+        )
+        Column(
             Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
         ) {
-            Box(
+            Row(
                 Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onBack),
-                contentAlignment = Alignment.Center
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "返回",
-                    tint = TextDim,
-                    modifier = Modifier.size(20.dp)
-                )
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .tactile25DSurface(shape = CircleShape, elevation = 10.dp)
+                        .clickable(onClick = onBack),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "返回",
+                        tint = TextMain,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Text("设置", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.weight(1f))
+                ZrcBrandLogo(size = 28.dp)
             }
-            Spacer(Modifier.width(8.dp))
-            Text("设置", style = MaterialTheme.typography.titleLarge)
-        }
 
         Column(
             Modifier
@@ -356,6 +363,7 @@ fun SettingsScreen(
                 if (ttsEngines.isNotEmpty()) ServiceList(ttsEngines)
             }
         }
+        }
     }
 }
 
@@ -372,9 +380,8 @@ private fun TtsPackRow(
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(ChipShape)
-            .background(PanelTop.copy(alpha = 0.65f))
-            .padding(10.dp)
+            .recessed25DWell(ChipShape)
+            .padding(11.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -486,9 +493,8 @@ private fun AsrModelRow(
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(ChipShape)
-            .background(PanelTop.copy(alpha = 0.65f))
-            .padding(10.dp)
+            .recessed25DWell(ChipShape)
+            .padding(11.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -612,9 +618,8 @@ private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(PanelShape)
-            .background(Brush.verticalGradient(listOf(PanelTop, Panel)))
-            .padding(14.dp),
+            .tactile25DSurface(shape = PanelShape, elevation = 12.dp)
+            .padding(16.dp),
         content = content
     )
 }

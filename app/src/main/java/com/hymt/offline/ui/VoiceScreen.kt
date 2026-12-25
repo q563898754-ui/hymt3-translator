@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -48,6 +49,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -188,67 +190,84 @@ fun VoiceScreen(
                         activeModelName = state.installedAsrModels.firstOrNull()?.title
                     )
                 } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(vertical = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        item(key = "stage-bar") {
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "点击任意气泡可全屏放大给对方看",
-                                    color = TextFaint,
-                                    fontSize = 11.sp
-                                )
-                                Spacer(Modifier.weight(1f))
-                                if (state.speaking) {
-                                    ActionChip(
-                                        icon = Icons.Filled.Stop,
-                                        text = "停止朗读",
-                                        accent = true,
-                                        accentColor = Danger,
-                                        onClick = onStopSpeaking
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                }
-                                if (state.voiceTurns.isNotEmpty()) {
-                                    Text(
-                                        text = "清空",
-                                        color = TextFaint,
-                                        fontSize = 11.sp,
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .clickable(onClick = onClearTurns)
-                                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-                        }
+                    val listState = rememberLazyListState()
+                    val hasLiveBubble = state.voicePhase != VoicePhase.IDLE &&
+                        (state.partial.isNotBlank() || state.voiceLiveOutput.isNotBlank())
+                    val totalItems = state.voiceTurns.size + if (hasLiveBubble) 1 else 0
 
-                        if (state.voicePhase != VoicePhase.IDLE && (state.partial.isNotBlank() || state.voiceLiveOutput.isNotBlank())) {
-                            item(key = "live-turn") {
-                                LiveStreamingBubble(
-                                    phase = state.voicePhase,
-                                    accentColor = stageAccent,
-                                    partial = state.partial,
-                                    liveOutput = state.voiceLiveOutput
-                                )
-                            }
+                    // 新对话或流式输出出现时自动平滑滚到最底部（最新一条在最下方）
+                    LaunchedEffect(state.voiceTurns.size, hasLiveBubble, state.voiceLiveOutput.length) {
+                        if (totalItems > 0) {
+                            listState.animateScrollToItem(totalItems - 1)
                         }
+                    }
 
-                        items(state.voiceTurns, key = { it.id }) { turn ->
-                            ConversationBubble(
-                                turn = turn,
-                                onReplay = { onReplayTurn(turn) },
-                                onCopy = {
-                                    clipboard.setText(AnnotatedString(displayTurnTarget(turn)))
-                                },
-                                onToggleCyrillic = { onToggleCyrillic(turn.id) },
-                                onFullscreen = { fullscreenTurn = turn }
+                    Column(Modifier.fillMaxSize()) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "点击任意气泡可全屏放大给对方看",
+                                color = TextFaint,
+                                fontSize = 11.sp
                             )
+                            Spacer(Modifier.weight(1f))
+                            if (state.speaking) {
+                                ActionChip(
+                                    icon = Icons.Filled.Stop,
+                                    text = "停止朗读",
+                                    accent = true,
+                                    accentColor = Danger,
+                                    onClick = onStopSpeaking
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            if (state.voiceTurns.isNotEmpty()) {
+                                Text(
+                                    text = "清空",
+                                    color = TextFaint,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable(onClick = onClearTurns)
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentPadding = PaddingValues(top = 6.dp, bottom = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom)
+                        ) {
+                            items(state.voiceTurns, key = { it.id }) { turn ->
+                                ConversationBubble(
+                                    turn = turn,
+                                    onReplay = { onReplayTurn(turn) },
+                                    onCopy = {
+                                        clipboard.setText(AnnotatedString(displayTurnTarget(turn)))
+                                    },
+                                    onToggleCyrillic = { onToggleCyrillic(turn.id) },
+                                    onFullscreen = { fullscreenTurn = turn }
+                                )
+                            }
+
+                            if (hasLiveBubble) {
+                                item(key = "live-turn") {
+                                    LiveStreamingBubble(
+                                        phase = state.voicePhase,
+                                        accentColor = stageAccent,
+                                        partial = state.partial,
+                                        liveOutput = state.voiceLiveOutput
+                                    )
+                                }
+                            }
                         }
                     }
                 }
