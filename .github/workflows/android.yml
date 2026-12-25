@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -57,3 +57,18 @@ jobs:
           name: hymt3-translator-debug
           path: app/build/outputs/apk/debug/*.apk
           retention-days: 30
+
+      - name: Publish APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          APK_NAME="ZRC-Translate-${VERSION}-debug.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            gh release upload "v${VERSION}" "$APK_NAME" --clobber
+          else
+            gh release create "v${VERSION}" "$APK_NAME" \
+              --title "ZRC 翻译 v${VERSION}" \
+              --notes "自动构建产物（${GITHUB_SHA::7}）"
+          fi
